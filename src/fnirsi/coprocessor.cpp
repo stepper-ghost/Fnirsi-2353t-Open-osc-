@@ -1,5 +1,6 @@
 #include "openosc/fnirsi/coprocessor.hpp"
 #include "openosc/fnirsi/board.hpp"
+#include "openosc/fnirsi/spi2.hpp"
 #include "coprocessor/companion.hpp"
 #include <cstring>
 
@@ -21,9 +22,7 @@ constexpr unsigned CsPort = 0, CsPin = 0, ReadyPort = 1, ReadyPin = 0;
 static_assert(CsPort < 5 && ReadyPort < 5 && CsPin < 16 && ReadyPin < 16);
 static_assert(!Wired || (CsPort != ReadyPort || CsPin != ReadyPin));
 static_assert(!Wired || (!(CsPort == 1 && CsPin >= 12) && !(ReadyPort == 1 && ReadyPin >= 12)));
-constexpr unsigned Spi2 = 0x40003800, Apb2Enable = 0x40021018, Apb1Enable = 0x4002101C;
-constexpr unsigned Busy = 1u << 7, TxEmpty = 1u << 1, RxFull = 1u;
-constexpr unsigned GpioB = 1;
+constexpr unsigned Apb2Enable = 0x40021018;
 bool synchronized = false;
 uint32_t sequence = 0;
 uint8_t commandSequence = 0;
@@ -51,16 +50,15 @@ template<class Test> bool until(Test &&test, uint32_t timeout) {
 
 bool slot(bool send, uint32_t readyTimeout = 20) {
     if (!until([] { return ready(); }, readyTimeout)) return false;
+    spi2::clock(6); // APB1/128. The flash uses the same bus at a different speed.
     pinWrite(CsPort, CsPin, false);
     bool ok = true;
     for (size_t i = 0; i < link::Packet; ++i) {
-        if (!until([] { return reg(Spi2 + 8) & TxEmpty; }, 2)) { ok = false; break; }
-        *reinterpret_cast<volatile uint8_t *>(Spi2 + 12) = send ? packet[i] : 0;
-        if (!until([] { return reg(Spi2 + 8) & RxFull; }, 2)) { ok = false; break; }
-        const uint8_t received = *reinterpret_cast<volatile uint8_t *>(Spi2 + 12);
+        uint8_t received;
+        if (!spi2::exchange(send ? packet[i] : 0, received)) { ok = false; break; }
         if (!send) packet[i] = received;
     }
-    if (!until([] { return !(reg(Spi2 + 8) & Busy); }, 2)) ok = false;
+    if (!spi2::finish()) ok = false;
     pinWrite(CsPort, CsPin, true);
     return until([] { return !ready(); }, 2) && ok;
 }
@@ -82,20 +80,12 @@ bool transfer(uint8_t opcode, uint32_t address, uint16_t length,
 
 bool initializeCompanion() {
     if (!Wired) return false;
-    reg(Apb2Enable) |= (1u << (CsPort + 2)) | (1u << (ReadyPort + 2)) | (1u << (GpioB + 2));
-    reg(Apb1Enable) |= 1u << 14;
-    pinWrite(GpioB, 12, true);
-    pinMode(GpioB, 12, 3);  // Keep the on-board W25Q128 deselected.
+    reg(Apb2Enable) |= (1u << (CsPort + 2)) | (1u << (ReadyPort + 2));
     pinWrite(CsPort, CsPin, true);
     pinMode(CsPort, CsPin, 3);
     pinWrite(ReadyPort, ReadyPin, false);
     pinMode(ReadyPort, ReadyPin, 8);
-    pinMode(GpioB, 13, 11); // Alternate push-pull SCK and MOSI.
-    pinMode(GpioB, 14, 4);  // MISO input.
-    pinMode(GpioB, 15, 11);
-    reg(Spi2) = (1u << 9) | (1u << 8) | (1u << 2) | (6u << 3); // Master, mode 0, APB1/128.
-    reg(Spi2 + 4) = 0;
-    reg(Spi2) |= 1u << 6;
+    spi2::initialize();
     synchronized = false;
     return true;
 }

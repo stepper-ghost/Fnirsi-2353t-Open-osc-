@@ -23,6 +23,9 @@ env.BuildSources(
     env.subst("$BUILD_DIR/fnirsi-dsp"), str(dsp_root),
     src_filter=["-<*>"] + [f"+<{p.relative_to(dsp_root).as_posix()}>" for p in cmsis_dsp.SOURCES],
 )
+fatfs_root = root / "vendor/fatfs"
+env.Append(CPPPATH=[str(fatfs_root)])
+env.BuildSources(env.subst("$BUILD_DIR/fnirsi-fatfs"), str(fatfs_root), src_filter=["+<ff.c>"])
 env.SConscript(str(root / "scripts/fnirsi_usb.py"), exports={"env": env})
 
 if stock := os.environ.get("OPENOSC_FNIRSI_STOCK"):

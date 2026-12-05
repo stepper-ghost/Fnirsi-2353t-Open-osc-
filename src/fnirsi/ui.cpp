@@ -249,10 +249,10 @@ void updateMeasurements(unsigned channel) {
         labelText(measurementsLine[1], "");
         return;
     }
-    char text[64];
+    char text[80];
     const auto& volts = voltageReadouts[channel];
     if (volts.valid) {
-        char low[12], high[12], pp[12], mean[12], rms[12];
+        char low[16], high[16], pp[16], mean[16], rms[16];
         formatVoltage(low, sizeof(low), volts.minimum);
         formatVoltage(high, sizeof(high), volts.maximum);
         formatVoltage(pp, sizeof(pp), volts.peakToPeak());
@@ -267,7 +267,7 @@ void updateMeasurements(unsigned channel) {
     std::snprintf(text, sizeof(text), "CH%u  Min %d  Max %d  P-P %u", channel + 1,
                   int(data.minimum), int(data.maximum), unsigned(data.peakToPeak()));
     labelText(measurementsLine[0], text);
-    char mean[12], rms[12];
+    char mean[16], rms[16];
     formatCode(mean, sizeof(mean), data.mean);
     formatCode(rms, sizeof(rms), data.rms);
     std::snprintf(text, sizeof(text), "Mean %s  RMS %s ADC codes", mean, rms);
@@ -527,7 +527,7 @@ void showUiStatus(const UiStatus& status) {
     visible(instrumentLine, !scope);
     if (!scope) labelText(instrumentLine, status.reading);
     if (scope && status.fft && spectrumLimit) {
-        char upper[12], center[12];
+        char upper[16], center[16];
         std::snprintf(upper, sizeof(upper), "%ld", static_cast<long>(spectrumLimit));
         std::snprintf(center, sizeof(center), "%ld.%d",
                       static_cast<long>(spectrumLimit / 2), spectrumLimit % 2 ? 5 : 0);

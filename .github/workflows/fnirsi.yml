@@ -23,6 +23,12 @@ jobs:
         run: |
           pio test -e native_fnirsi
           python scripts/test_fnirsi_fft.py
+          python -m unittest discover -s scripts/tests -p test_fnirsi_calibration.py
+          cc -std=c99 -Iconfig/fnirsi -Ivendor/fatfs -c vendor/fatfs/ff.c -o /tmp/fnirsi-fatfs.o
+          c++ -std=c++17 -Wall -Wextra -Werror -Iconfig/fnirsi -Iinclude -Ivendor/fatfs \
+            tests/test_fnirsi_local_files.cpp src/fnirsi/local_files.cpp src/acquisition/frame.cpp \
+            /tmp/fnirsi-fatfs.o -o /tmp/fnirsi-local-files
+          /tmp/fnirsi-local-files
           for test in spi_protocol fnirsi_meter fnirsi_measurement; do
             case "$test" in
               spi_protocol) src="" ;;
@@ -44,18 +50,21 @@ jobs:
     runs-on: ubuntu-24.04
     container: espressif/idf:v5.5.6
     timeout-minutes: 20
+    strategy:
+      matrix:
+        board: [waveshare, xiao]
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Build Waveshare N8R8 firmware
+      - name: Build ESP32-S3 firmware
         shell: bash
         run: |
           . /opt/esp/idf/export.sh
-          idf.py -C src/esp32s3 build
+          idf.py -C src/esp32s3 -D OPENOSC_FNIRSI_ESP_BOARD=${{ matrix.board }} build
       - uses: actions/upload-artifact@v7
         with:
-          name: OpenOSC-FNIRSI-ESP32-S3
+          name: OpenOSC-FNIRSI-ESP32-S3-${{ matrix.board }}
           path: |
             src/esp32s3/build/openosc_fnirsi_companion.bin
             src/esp32s3/build/bootloader/bootloader.bin
