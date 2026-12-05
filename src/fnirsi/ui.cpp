@@ -3,6 +3,7 @@
 #include "openosc/fnirsi/board.hpp"
 #include "openosc/fnirsi/measurement.hpp"
 #include "openosc/fnirsi/scope_tools.hpp"
+#include "openosc/ui/components/bode_view.hpp"
 #include "openosc/ui/components/decode_table.hpp"
 #include "openosc/ui/components/generator_preview.hpp"
 #include "openosc/ui/components/menu_row.hpp"
@@ -52,6 +53,7 @@ constexpr MenuEntry MenuItems[] = {
     {"Bluetooth", UiAction::ToggleBle},
     {"Multimeter", UiAction::ToggleMeter},
     {"Signal generator", UiAction::ToggleGenerator},
+    {"Backlight", UiAction::BacklightStep},
 };
 constexpr unsigned MenuSize = sizeof(MenuItems) / sizeof(MenuItems[0]);
 enum class MenuPage { Root, Display, Input };
@@ -98,7 +100,14 @@ uint32_t lastMeterDraw;
 lv_obj_t* generatorPanel;
 lv_obj_t* generatorRate;
 lv_obj_t* generatorApplied;
-lv_obj_t* bodeLine;
+ui::BodeView bodeView;
+scope::BodeResults bodeAnalysis;
+scope::BodeCursor bodeCursor[2];
+enum class BodePage { Both, Gain, Phase, Table, Results, Count };
+BodePage bodePage;
+bool bodeSecond, bodeDirty = true;
+uint32_t shownBodeRevision;
+char bodeHeading[36];
 ui::GeneratorPreview generatorPreview;
 ui::ParameterBar generatorFields;
 enum class GeneratorField { Frequency, Duty, Level };
@@ -113,6 +122,7 @@ ui::MenuPalette menuPalette;
 unsigned menuIndex;
 MenuPage menuPage;
 unsigned activeChannel;
+unsigned shownBrightness;
 AcquisitionSettings menuInputs;
 uint16_t candidateButtons;
 uint16_t stableButtons;
@@ -335,19 +345,79 @@ UiAction generatorAction(uint16_t pressed) {
     }
 }
 
-void showBodePoint(const UiStatus& status) {
-    char text[65];
-    if (!status.bodePoints || !status.bodeMeasured) {
-        std::snprintf(text, sizeof(text), "%s", status.bodeStatus);
-    } else {
-        const auto& point = status.bodePoints[status.bodeMeasured - 1];
-        char frequency[17] = "--", gain[12] = "--", phase[12] = "--";
-        plot::Format::quantity(point.frequencyHz, "Hz", frequency, sizeof frequency, 4);
-        if (point.valid()) Decimal::fixed(point.gainDb, 2, gain, sizeof gain);
-        if (point.phased()) Decimal::fixed(point.phaseDeg, 1, phase, sizeof phase);
-        std::snprintf(text, sizeof(text), "%u  |  %s  |  %s dB  |  %s°", status.bodeMeasured, frequency, gain, phase);
+void showBodeView(const UiStatus& status) {
+    if (!bodeView.root()) {
+        Theme theme;
+        theme.background = Background;
+        theme.foreground = Text;
+        theme.grid = Grid;
+        theme.muted = Muted;
+        theme.accent = Accent;
+        bodeView.create(lv_obj_get_parent(scopePlot), theme);
     }
-    labelText(bodeLine, text);
+    const unsigned measured = status.bodePoints ? status.bodeMeasured : 0;
+    const bool running = std::strcmp(status.bodeStatus, "RUN") == 0;
+    const auto& previous = bodeView.data();
+    const bool newRun = status.bodeRevision != shownBodeRevision || status.bodePoints != previous.points;
+    const bool newPoints = newRun || measured != previous.measured;
+    char heading[sizeof bodeHeading];
+    std::snprintf(heading, sizeof heading, "%s %u/%u", status.bodeStatus, measured, status.bodeCount);
+    if (newRun) {
+        for (auto& cursor : bodeCursor) cursor = {};
+        bodeSecond = false;
+        bodePage = BodePage::Both;
+        shownBodeRevision = status.bodeRevision;
+    } else if (newPoints) {
+        for (auto& cursor : bodeCursor) cursor.follow(previous.measured, measured);
+    }
+    if (newPoints) bodeAnalysis = scope::BodeResults::of(status.bodePoints, measured);
+    if (bodeView.visible() && !bodeDirty && !newPoints && !std::strcmp(bodeHeading, heading)) return;
+    std::snprintf(bodeHeading, sizeof(bodeHeading), "%s", heading);
+    ui::BodeViewData data;
+    data.points = status.bodePoints;
+    data.count = status.bodeCount;
+    data.measured = measured;
+    data.cursor = bodeCursor[bodeSecond];
+    data.cursor.table = bodePage == BodePage::Table;
+    data.other = bodeCursor[!bodeSecond].point;
+    data.second = bodeSecond;
+    data.results = bodePage == BodePage::Results;
+    if (bodePage == BodePage::Gain) data.graphs = ui::BodeGraphs::Gain;
+    if (bodePage == BodePage::Phase) data.graphs = ui::BodeGraphs::Phase;
+    data.markers = scope::BodeMarkers::of(data.points, data.measured);
+    data.analysis = &bodeAnalysis;
+    data.run = status.bodeRun;
+    data.excitation = status.bodeExcitation;
+    data.status = bodeHeading;
+    data.running = running;
+    if (status.bodeRun) {
+        data.startHz = status.bodeRun->startMillihertz / 1000.0;
+        data.stopHz = status.bodeRun->stopMillihertz / 1000.0;
+    }
+    bodeView.show(data);
+    bodeDirty = false;
+}
+
+UiAction bodeAction(uint16_t pressed) {
+    if (isPressed(pressed, Button::RunStop)) return UiAction::BodeToggle;
+    if (isPressed(pressed, Button::Menu)) {
+        bodeSecond = !bodeSecond;
+        bodeDirty = true;
+    } else if (isPressed(pressed, Button::Select)) {
+        bodePage = BodePage((unsigned(bodePage) + 1) % unsigned(BodePage::Count));
+        bodeDirty = true;
+    }
+    const auto& data = bodeView.data();
+    auto& cursor = bodeCursor[bodeSecond];
+    const int horizontal = int(isPressed(pressed, Button::Right)) - int(isPressed(pressed, Button::Left));
+    const int vertical = int(isPressed(pressed, Button::Down)) - int(isPressed(pressed, Button::Up));
+    if (horizontal) cursor.step(horizontal, data.measured);
+    if (vertical) {
+        if (bodePage == BodePage::Table) cursor.page(vertical, data.measured);
+        else cursor.jump(vertical > 0, data.points, data.measured);
+    }
+    bodeDirty = bodeDirty || horizontal || vertical;
+    return UiAction::None;
 }
 
 void showDecodeTable(const UiStatus& status) {
@@ -490,15 +560,18 @@ void showMenuSelection() {
     labelText(menuTitle, displayPage ? "Scope display" : "Options");
     const unsigned size = menuSize();
     const unsigned top = menuIndex < VisibleRows ? 0 : menuIndex - VisibleRows + 1;
+    char brightness[12];
+    std::snprintf(brightness, sizeof(brightness), "%u%%", shownBrightness);
     for (unsigned i = 0; i < VisibleRows; ++i) {
         const unsigned index = top + i;
         auto& row = menuRows[i];
         if (index < size) {
             const auto option = DisplayRow(index);
-            row.update(menu, 24 + int(i) * 21, 21,
-                       displayPage ? displayRowName(option) : MenuItems[index].label,
-                       displayPage ? displayRowValue(option) : (MenuItems[index].action == UiAction::None ? ">" : ""),
-                       index == menuIndex, menuPalette, 6, 276);
+            const char* name = displayPage ? displayRowName(option) : MenuItems[index].label;
+            const char* value = displayPage ? displayRowValue(option)
+                : MenuItems[index].action == UiAction::BacklightStep ? brightness
+                : MenuItems[index].action == UiAction::None ? ">" : "";
+            row.update(menu, 24 + int(i) * 21, 21, name, value, index == menuIndex, menuPalette, 6, 276);
         }
         row.visible(index < size);
     }
@@ -567,8 +640,9 @@ UiAction menuAction(uint16_t pressed) {
             }
             return UiAction::None;
         }
-        visible(menu, false);
         const auto action = MenuItems[menuIndex].action;
+        if (action == UiAction::BacklightStep) return action;
+        visible(menu, false);
         if (action == UiAction::None && controlInScope) {
             decodeViewer = true;
             decodeSelected = decodeDetailLine = 0;
@@ -745,8 +819,6 @@ bool initializeUi(scope::SpectrumStorage& spectrum) {
     viewOptions.lockTrigger = false; // The viewport below is in actual record indices.
     viewOptions.showTrigger = false;
     frameLine = label(screen, 8, 172, 304, "", Muted);
-    bodeLine = label(screen, 8, 172, 304, "", Accent);
-    visible(bodeLine, false);
     decodeLine = label(screen, 8, 190, 304, "", Text);
     for (unsigned i = 0; i < 2; ++i) {
         measurementsLine[i] = label(screen, 8, 172 + int32_t(i) * 18, 304, "");
@@ -807,6 +879,7 @@ UiAction serviceUi(uint32_t now) {
     }
     if (!isPressed(stableButtons, Button::Power)) powerDown = false;
     if (isVisible(menu)) return menuAction(pressed);
+    if (bodeView.visible()) return bodeAction(pressed);
     return decodeViewer ? decodeAction(pressed) : scopeAction(pressed);
 }
 
@@ -898,6 +971,10 @@ void showDecode(const char* summary) {
 
 void showUiStatus(const UiStatus& status) {
     if (!scopePlot) return;
+    if (shownBrightness != status.brightness) {
+        shownBrightness = status.brightness;
+        if (menuPage == MenuPage::Root && isVisible(menu)) showMenuSelection();
+    }
     const bool meter = status.meter != nullptr;
     if (status.generator && !generatorControls) generatorRedraw = true;
     generatorControls = status.generator != nullptr;
@@ -914,8 +991,8 @@ void showUiStatus(const UiStatus& status) {
     if (!scope || bode) decodeViewer = false;
     if (decodeViewer) showDecodeTable(status);
     else decodeTable.hide();
-    visible(bodeLine, bode);
-    if (bode) showBodePoint(status);
+    if (bode) showBodeView(status);
+    else bodeView.hide();
     controlInScope = scope;
     fftVisible = status.fft;
     const bool showTrace = scope && !decodeViewer && (!status.fft || spectrumOverlay);
@@ -932,9 +1009,9 @@ void showUiStatus(const UiStatus& status) {
         }
     }
     activeChannel = active;
-    visible(scopePlot, scope && !decodeViewer);
+    visible(scopePlot, scope && !decodeViewer && !bode);
     visible(frameLine, scope && !showReadouts && !bode && !decodeViewer);
-    visible(decodeLine, scope && !showReadouts && !decodeViewer);
+    visible(decodeLine, scope && !showReadouts && !decodeViewer && !bode);
     for (auto* line : measurementsLine) visible(line, showReadouts);
     if (showReadouts) updateMeasurements(active);
     visible(instrumentLine, !scope && !meter && !generatorControls);
@@ -953,7 +1030,6 @@ void showUiStatus(const UiStatus& status) {
     if (generatorControls) std::snprintf(unit, sizeof(unit), "Signal generator  |  %s",
         status.generator->requested.arbitrary() ? "Repetition rate" : "Frequency");
     else if (!scope) std::snprintf(unit, sizeof(unit), "%s", status.instrument ? status.instrument : "Multimeter");
-    else if (bode) std::snprintf(unit, sizeof(unit), "Bode sweep  |  %s", status.bodeStatus);
     else if (decodeViewer) std::snprintf(unit, sizeof(unit), "Decoder %s%s%s", decodeDetail ? "event" : "results",
                                        status.decoder ? "  |  " : "", status.decoder ? status.decoder : "");
     else if (control == Control::View) std::snprintf(unit, sizeof(unit), "View  |  Left/Right pan  |  Up/Down zoom");
@@ -969,9 +1045,11 @@ void showUiStatus(const UiStatus& status) {
         std::snprintf(unit, sizeof(unit), "CH%u selected  |  ADC codes  |  %s", active + 1, status.decoder);
     else std::snprintf(unit, sizeof(unit), "CH%u selected  |  ADC codes", active + 1);
     labelText(unitLine, unit);
+    visible(unitLine, !bode);
     labelText(storageLine, generatorControls ? "RUN/STOP OUTPUT   SELECT WAVE   MOVE FIELD"
         : meter ? "RUN/STOP HOLD   SELECT REL   MOVE TREND"
-        : decodeViewer ? "ARROWS SCROLL   SELECT DETAIL   MENU BACK" : status.detail ? status.detail : status.storage);
+        : decodeViewer ? "ARROWS SCROLL   SELECT DETAIL   MENU BACK"
+        : bode ? "SELECT VIEW   MENU A/B   RUN/STOP BACK" : status.detail ? status.detail : status.storage);
     labelText(radioLine, status.wireless);
 }
 

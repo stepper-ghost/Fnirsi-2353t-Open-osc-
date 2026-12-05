@@ -79,12 +79,14 @@ void box(lv_layer_t *layer, int x1, int y1, int x2, int y2, uint32_t color) {
     lv_draw_rect(layer, &d, &a);
 }
 void frequency(double hz, char *out, size_t capacity) { plot::Format::quantity(hz, "Hz", out, capacity, 3); }
+#if !defined(OPENOSC_FNIRSI_2C53T)
 void perDivision(unsigned range, char *out, size_t capacity) { // Exact: the table's values are whole or one decimal.
     const uint32_t mv = scope::VoltageRanges::millivolts(range);
     if (mv < 1000) std::snprintf(out, capacity, "%u mV", unsigned(mv));
     else if (mv % 1000) std::snprintf(out, capacity, "%u.%u V", unsigned(mv / 1000), unsigned(mv % 1000 / 100));
     else std::snprintf(out, capacity, "%u V", unsigned(mv / 1000));
 }
+#endif
 } // namespace
 
 // Why a point is invalid: in the readout (Full) and, shorter, in the table's note column (Compact).
@@ -606,8 +608,12 @@ void BodeView::footer(lv_layer_t *layer, int y) const {
     } else if (p.valid()) std::snprintf(s, sizeof s, "#%u", d.cursor.point + 1);
     else i18n::format<TextId::BodeIndexInvalid>(s, sizeof s, i18n::Integer(long(d.cursor.point + 1)), reason(p.flags));
     text(layer, s, Margin, y, Width - 2 * Margin, foreground_);
+#if defined(OPENOSC_FNIRSI_2C53T)
+    std::snprintf(ranges, sizeof ranges, "CH1 range %u | CH2 range %u", unsigned(p.range[0]), unsigned(p.range[1]));
+#else
     perDivision(p.range[0], one, sizeof one); perDivision(p.range[1], two, sizeof two);
     std::snprintf(ranges, sizeof ranges, "%s | %s /div", one, two);
+#endif
     if (width(s) + 12 + width(ranges) <= Width - 2 * Margin) text(layer, ranges, Margin, y, Width - 2 * Margin, muted_, LV_TEXT_ALIGN_RIGHT);
 }
 } // namespace openosc::ui

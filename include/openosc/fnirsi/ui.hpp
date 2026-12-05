@@ -9,8 +9,8 @@ class RelativeReading;
 class Statistics;
 struct Result;
 }
-namespace openosc::generator { struct Snapshot; }
-namespace openosc::scope { struct BodePoint; }
+namespace openosc::generator { struct Settings; struct Snapshot; }
+namespace openosc::scope { struct BodePoint; struct BodeSettings; }
 namespace openosc::decoding { class ResultSet; class ResultSets; struct Settings; }
 
 namespace openosc::fnirsi {
@@ -25,7 +25,7 @@ enum class UiAction : uint8_t {
     GeneratorOutputToggle, GeneratorNextShape,
     GeneratorFrequencyDown, GeneratorFrequencyUp, GeneratorDutyDown, GeneratorDutyUp,
     GeneratorLevelDown, GeneratorLevelUp,
-    BodeToggle,
+    BodeToggle, BacklightStep,
 };
 
 struct UiStatus {
@@ -54,7 +54,12 @@ struct UiStatus {
     const generator::Snapshot* generator = nullptr;
     const scope::BodePoint* bodePoints = nullptr;
     unsigned bodeMeasured = 0;
+    unsigned bodeCount = 0;
+    uint32_t bodeRevision = 0;
     const char* bodeStatus = nullptr;
+    const scope::BodeSettings* bodeRun = nullptr;
+    const generator::Settings* bodeExcitation = nullptr;
+    unsigned brightness = 0;
 };
 
 // Call after initializeDisplay().
