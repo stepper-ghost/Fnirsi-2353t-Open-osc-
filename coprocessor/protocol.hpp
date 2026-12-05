@@ -6,7 +6,7 @@
 namespace fnirsi::link {
 constexpr size_t Header = 24, Payload = 1024, Packet = Header + Payload;
 constexpr uint32_t Magic = 0x31505346; // FSP1, little endian
-enum class Op : uint8_t { Info=1, Read=2, Write=3 };
+enum class Op : uint8_t { Info=1, Read=2, Write=3, Companion=4 };
 enum class Status : uint8_t { Ok=0, Invalid=1, Bounds=2, Unsupported=3, NotReady=4 };
 struct Message {
     uint8_t op=0, status=0;
@@ -17,17 +17,18 @@ inline uint32_t get32(const uint8_t* p) {
     return uint32_t(p[0]) | uint32_t(p[1])<<8 | uint32_t(p[2])<<16 | uint32_t(p[3])<<24;
 }
 inline void put32(uint8_t* p,uint32_t v) { for(unsigned i=0;i<4;i++) p[i]=uint8_t(v>>(8*i)); }
-inline uint32_t crc32(const uint8_t* p,size_t n) {
-    uint32_t c=~uint32_t(0);
-    while(n--) { c^=*p++; for(unsigned i=0;i<8;i++) c=(c>>1)^(0xedb88320u & (0u-(c&1u))); }
-    return ~c;
+inline uint32_t crc32_update(uint32_t state, const uint8_t *data, size_t bytes) {
+    for (size_t i = 0; i < bytes; ++i) {
+        state ^= data[i];
+        for (unsigned bit = 0; bit < 8; ++bit)
+            state = (state >> 1) ^ (0xedb88320u & (0u - (state & 1u)));
+    }
+    return state;
 }
+inline uint32_t crc32(const uint8_t *data, size_t bytes) { return ~crc32_update(UINT32_MAX, data, bytes); }
 // Fixed length transactions. CRC covers bytes 0..19 and all payload/padding.
-inline uint32_t packet_crc(const uint8_t* p) {
-    uint8_t tmp[Packet-4];
-    std::memcpy(tmp,p,20);
-    std::memcpy(tmp+20,p+Header,Payload);
-    return crc32(tmp,sizeof tmp);
+inline uint32_t packet_crc(const uint8_t *packet) {
+    return ~crc32_update(crc32_update(UINT32_MAX, packet, 20), packet + Header, Payload);
 }
 inline bool encode(uint8_t* p,const Message& m,const uint8_t* data=nullptr,size_t bytes=0) {
     if(m.length>Payload || bytes>m.length || (bytes && !data)) return false;
@@ -47,11 +48,16 @@ inline bool decode(const uint8_t* p,size_t n,Message& m) {
 inline bool in_bounds(uint32_t address,uint32_t size,uint32_t capacity) {
     return address<=capacity && size<=capacity-address;
 }
+inline bool idle(const uint8_t *packet, size_t bytes) {
+    if (bytes != Packet) return false;
+    for (size_t i = 0; i < bytes; ++i)
+        if (packet[i]) return false;
+    return true;
+}
 // Caller owns zero-initialized memory; no direct access outside this interface.
-inline bool handle(const uint8_t* request,size_t n,uint8_t* response,uint8_t* store,uint32_t capacity) {
-    Message q{},r{};
-    if(!decode(request,n,q) || q.status || (q.op&0x80)) return false;
-    r=q; r.op|=0x80; r.status=uint8_t(Status::Ok); r.length=0;
+inline bool handle_memory(const uint8_t* request, const Message &q, uint8_t* response,
+                          uint8_t* store, uint32_t capacity) {
+    Message r=q; r.op|=0x80; r.status=uint8_t(Status::Ok); r.length=0;
     const auto fail=[&](Status s){r.status=uint8_t(s); return encode(response,r);};
     if(q.op==uint8_t(Op::Info)) {
         if(q.length || q.address) return fail(Status::Invalid);
@@ -66,5 +72,10 @@ inline bool handle(const uint8_t* request,size_t n,uint8_t* response,uint8_t* st
         return encode(response,r);
     }
     r.length=q.length; return encode(response,r,store+q.address,q.length);
+}
+inline bool handle(const uint8_t* request,size_t n,uint8_t* response,uint8_t* store,uint32_t capacity) {
+    Message q{};
+    return decode(request, n, q) && !q.status && !(q.op & 0x80) &&
+           handle_memory(request, q, response, store, capacity);
 }
 }

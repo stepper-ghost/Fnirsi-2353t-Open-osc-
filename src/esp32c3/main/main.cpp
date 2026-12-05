@@ -2,6 +2,7 @@
 #include "network.hpp"
 #include "network_identity.hpp"
 #include "portal.hpp"
+#include "radio_commands.hpp"
 #include "signal_snapshot.hpp"
 #include "openosc/companion/protocol.hpp"
 #include "driver/gpio.h"
@@ -305,36 +306,14 @@ private:
         return reading;
     }
     void status(uint8_t requestFlags) {
-        reply_.data[1] = uint8_t(network_.mode());
-        reply_.data[2] = network_.flags() | Flag::WifiSettings | (files_.active() ? Flag::FileRequest : 0) |
-                         (bluetooth_.enabled() ? Flag::Ble : 0);
-        reply_.data[3] = network_.idle();
-        reply_.data[4] = network_.count();
-        if ((requestFlags & IncludeScpiSession) && bridge_.session()) reply_.data[4] |= ScpiSession;
+        uint8_t details = 0;
         if ((requestFlags & IncludeDevelopment) && network_.developmentAllowed()) {
-            reply_.data[4] |= DevelopmentAvailable;
-            if (network_.developmentEnabled()) reply_.data[4] |= DevelopmentEnabled;
+            details |= DevelopmentAvailable;
+            if (network_.developmentEnabled()) details |= DevelopmentEnabled;
         }
-        put32(reply_.data + 5, network_.ipv4());
-        put32(reply_.data + 9, network_.passkey());
-        if (network_.mode() == Mode::AccessPoint)
-            std::strncpy(reinterpret_cast<char *>(reply_.data + LegacyApPasswordOffset), network_.apPassword(),
-                         LegacyApPasswordBytes);
-        const char *network = network_.mode() == Mode::Station ? network_.ssid() : network_.name();
-        unsigned offset = NetworkNameOffset;
-        if (requestFlags & IncludeWifiSettings) {
-            reply_.data[offset++] = network_.wifiPower();
-            if (network_.mode() == Mode::AccessPoint) {
-                const auto size = std::strlen(network_.apPassword());
-                reply_.data[offset++] = size;
-                std::memcpy(reply_.data + offset, network_.apPassword(), size);
-                offset += size;
-            }
-        }
-        if (requestFlags & IncludeSignalLevels) writeStatusSignals(reply_, offset, sampleSignal(milliseconds()).levels);
-        const auto size = std::strlen(network);
-        std::memcpy(reply_.data + offset, network, size);
-        reply_.size = offset + size;
+        const auto levels = requestFlags & IncludeSignalLevels ? sampleSignal(milliseconds()).levels : SignalLevels{};
+        writeRadioStatus(reply_, network_, bluetooth_, bridge_, requestFlags, levels,
+                         files_.active() ? Flag::FileRequest : 0, details);
     }
     // The instrument's output in a long frame: answered like any request (its reply cached by sequence).
     void stream(SleepTimer &sleepTimer) {
@@ -418,44 +397,7 @@ private:
         case Command::ReleaseLink:
             ok = !r.size && network_.developmentEnabled();
             break;
-        case Command::Mode:
-            if (portal_.updating()) { ok = false; break; }
-            if (r.size == 1 && r.data[0] == uint8_t(Mode::Station) && !*network_.ssid()) {
-                reply_.data[0] = uint8_t(Result::NoSavedNetwork);
-                return;
-            }
-            ok = r.size == 1 && network_.mode(Mode(r.data[0]), now);
-            break;
-        case Command::Scan: ok = r.size == 0 && network_.scan(); break;
-        case Command::Network: {
-            const auto *ap = r.size == 1 ? network_.network(r.data[0]) : nullptr;
-            if (!ap) { ok = false; break; }
-            const auto bytes = strnlen(reinterpret_cast<const char *>(ap->ssid), SsidBytes);
-            reply_.data[1] = r.data[0];
-            reply_.data[2] = ap->authmode != WIFI_AUTH_OPEN;
-            reply_.data[3] = uint8_t(ap->rssi);
-            std::memcpy(reply_.data + 4, ap->ssid, bytes);
-            reply_.size = 4 + bytes;
-            break;
-        }
-        case Command::Join: {
-            const unsigned bytes = r.size ? r.data[0] : 0;
-            if (!bytes || bytes > SsidBytes || bytes + 1 > r.size || r.size - bytes - 1 > PasswordBytes ||
-                std::memchr(r.data + 1, 0, r.size - 1)) { ok = false; break; }
-            char ssid[SsidBytes + 1]{}, password[PasswordBytes + 1]{};
-            std::memcpy(ssid, r.data + 1, bytes);
-            std::memcpy(password, r.data + 1 + bytes, r.size - bytes - 1);
-            ok = !portal_.updating() && network_.join(ssid, password, now);
-            break;
-        }
-        case Command::Bluetooth: ok = r.size == 1 && r.data[0] < 2 && bluetooth_.enable(r.data[0], network_.name(), network_.passkey()); break;
-        case Command::Tcp: ok = r.size == 1 && r.data[0] < 2 && network_.setTcp(r.data[0]); break;
-        case Command::Idle: ok = r.size == 1 && network_.setIdle(r.data[0]); break;
-        case Command::WifiPower: ok = r.size == 1 && network_.setWifiPower(r.data[0]); break;
-        case Command::Clock:
-            put32(reply_.data + 1, Network::utc()); reply_.size = 5; break;
         case Command::FileExchange: files_.exchange(r, reply_); break;
-        case Command::Exchange: bridge_.exchange(r, reply_); break;
         case Command::Link: // The speed takes effect once this reply is fetched.
             ok = r.size == 2 && r.data[0] == LinkVersion && r.data[1] < SpeedCount && (speedMask & (1u << r.data[1]));
             if (ok) { reply_.data[1] = LinkVersion; reply_.data[2] = r.data[1]; reply_.size = 3; switchTo_ = r.data[1]; }
@@ -464,7 +406,7 @@ private:
             ok = !portal_.updating() && r.size == 0 && (network_.ipv4() || bluetooth_.enabled());
             if (ok) prepared_ = now + 5000;
             break;
-        default: ok = false; break;
+        default: ok = radioCommand(r, reply_, now, network_, bluetooth_, bridge_, portal_.updating()); break;
         }
         if (!ok) reply_.data[0] = uint8_t(Result::Failed);
     }
