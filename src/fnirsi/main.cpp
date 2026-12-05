@@ -7,6 +7,7 @@
 #include "openosc/fnirsi/measurement.hpp"
 #include "openosc/fnirsi/meter.hpp"
 #include "openosc/fnirsi/scope_tools.hpp"
+#include "openosc/fnirsi/stack_probe.h"
 #include "openosc/fnirsi/ui.hpp"
 #include "openosc/fnirsi/usb.hpp"
 #include "openosc/acquisition/spectrum.hpp"
@@ -26,6 +27,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <strings.h>
+
+extern "C" uint32_t _stack_probe_bottom, _estack;
 
 namespace openosc::fnirsi {
 namespace {
@@ -1379,6 +1382,20 @@ public:
     const char *version() const override { return "FNIRSI-DEV"; }
 
     bool extension(const scpi::Command &command, char *out, size_t size, int16_t &error) override {
+        if (scpi::Header::matches(command.header, "SYSTem:MEMory:SRAM")) {
+            if (!command.query) { error = -109; return true; }
+            const auto ui = uiMemory();
+            const uintptr_t bottom = reinterpret_cast<uintptr_t>(&_stack_probe_bottom);
+            uintptr_t cursor = bottom;
+            const uintptr_t top = reinterpret_cast<uintptr_t>(&_estack);
+            while (cursor < top && *reinterpret_cast<const volatile uint32_t *>(cursor) == OPENOSC_FNIRSI_STACK_FILL)
+                cursor += sizeof(uint32_t);
+            std::snprintf(out, size, "%lu,%lu,%lu,%lu,%lu",
+                static_cast<unsigned long>(top - bottom), static_cast<unsigned long>(cursor - bottom),
+                static_cast<unsigned long>(ui.freeBytes), static_cast<unsigned long>(ui.largestFreeBlock),
+                static_cast<unsigned long>(ui.peakUsedBytes));
+            return true;
+        }
         if (scpi::Header::matches(command.header, "SYSTem:BATTery:RAW")) {
             if (!command.query) error = -109;
             else {

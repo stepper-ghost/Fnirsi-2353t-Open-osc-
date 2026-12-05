@@ -6,6 +6,7 @@ MEMORY {
     RAM (rwx)  : ORIGIN = 0x20000000, LENGTH = 224K - 32
 }
 _estack = ORIGIN(RAM) + LENGTH(RAM);
+_stack_probe_bottom = _estack - 8192;
 SECTIONS {
     .isr_vector : { KEEP(*(.isr_vector)) } > FLASH
     .text : {
@@ -56,5 +57,5 @@ SECTIONS {
     end = .;
     ASSERT(ADDR(.isr_vector) == 0x08007000, "Invalid factory IAP vector address")
     ASSERT(LOADADDR(.data) + SIZEOF(.data) <= 0x080F0000, "Factory IAP image exceeds reserved flash boundary")
-    ASSERT(_end + 8192 <= _estack, "FNIRSI needs at least 8 KiB for stack")
+    ASSERT(_end <= _stack_probe_bottom, "FNIRSI needs at least 8 KiB for stack")
 }

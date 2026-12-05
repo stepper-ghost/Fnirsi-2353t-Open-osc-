@@ -21,6 +21,12 @@
 #include "lvgl.h"
 
 namespace openosc::fnirsi {
+UiMemory uiMemory() {
+    lv_mem_monitor_t memory{};
+    lv_mem_monitor(&memory);
+    return {uint32_t(memory.free_size), uint32_t(memory.free_biggest_size), uint32_t(memory.max_used)};
+}
+
 namespace {
 
 constexpr unsigned DrawRows = 6;

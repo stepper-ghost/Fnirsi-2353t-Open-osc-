@@ -1,3 +1,5 @@
+#include "openosc/fnirsi/stack_probe.h"
+
 .syntax unified
 .cpu cortex-m4
 .thumb
@@ -37,6 +39,15 @@ Reset_Handler:
     cpsid i
     ldr sp, =_estack
     bl openosc_fnirsi_early_power_hold
+
+    /* No live stack frames here. Measure subsequent stack writes, including interrupts. */
+    ldr r0, =_stack_probe_bottom
+    ldr r1, =_estack
+    ldr r2, =OPENOSC_FNIRSI_STACK_FILL
+.Lfill_stack:
+    str r2, [r0], #4
+    cmp r0, r1
+    blo .Lfill_stack
 
     /* Mask and clear interrupts left by the factory USB updater. */
     ldr r0, =0xE000E010

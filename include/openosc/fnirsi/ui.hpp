@@ -70,4 +70,11 @@ void clearUiRecord();
 void showDecode(const char* summary);
 void showUiStatus(const UiStatus& status);
 
+struct UiMemory {
+    uint32_t freeBytes;
+    uint32_t largestFreeBlock;
+    uint32_t peakUsedBytes;
+};
+UiMemory uiMemory();
+
 } // namespace openosc::fnirsi
