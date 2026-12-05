@@ -39,14 +39,19 @@ env.Append(CPPPATH=[str(fatfs_root)])
 env.BuildSources(env.subst("$BUILD_DIR/fnirsi-fatfs"), str(fatfs_root), src_filter=["+<ff.c>"])
 env.SConscript(str(root / "scripts/fnirsi_usb.py"), exports={"env": env})
 
+fpga_payload = None
 if stock := os.environ.get("OPENOSC_FNIRSI_STOCK"):
+    from extract_fnirsi_fpga import extract
+
+    stock_path = Path(stock).resolve()
+    fpga_payload = extract(stock_path.read_bytes())
     env.Append(CPPDEFINES=["OPENOSC_FNIRSI_EMBED_FPGA"])
     build = Path(env.subst("$BUILD_DIR"))
     generated = build / "fnirsi-input"
     generated.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         [sys.executable, str(root / "scripts/extract_fnirsi_fpga.py"),
-         str(Path(stock).resolve()), str(generated / "fnirsi_fpga.S")],
+         str(stock_path), str(generated / "fnirsi_fpga.S")],
         check=True,
     )
     env.BuildSources(str(build / "fnirsi-stock"), str(generated), src_filter=["+<fnirsi_fpga.S>"])
@@ -73,11 +78,8 @@ def check_guest(target, source, env):
         not address & 1 or not base <= address - 1 < base + len(data) for address in handlers
     ):
         raise ValueError("Invalid FNIRSI guest interrupt vectors")
-    if stock:
-        from extract_fnirsi_fpga import extract
-        payload = extract(Path(stock).resolve().read_bytes())
-        if data.count(payload) != 1:
-            raise ValueError("FNIRSI guest must contain the checked FPGA payload exactly once")
+    if fpga_payload is not None and data.count(fpga_payload) != 1:
+        raise ValueError("FNIRSI guest must contain the checked FPGA payload exactly once")
     print(f"Verified FNIRSI guest image at {base:#010x}, {len(data)} bytes")
 
 
