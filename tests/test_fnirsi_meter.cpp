@@ -19,6 +19,10 @@ int main() {
     const uint8_t diode[12] = {0x5a, 0xa5, 0xe0, 0xfb, 0x87, 0xef, 0x8b, 0, 0x02};
     const uint8_t unverifiedVolts[12] = {0x5a, 0xa5, 0xcc, 0x47, 0xfe, 0xeb, 0x47, 0x20, 0};
     const uint8_t incompleteFrame[12] = {0x5a, 0x5a};
+    // EXP-205/206, live records on unit #2.
+    const uint8_t continuityShort[12] = {0x5a, 0xa5, 0x00, 0xe0, 0x1b, 0x8a, 0x0a, 0x28, 0, 0, 1, 0x35};
+    const uint8_t continuityOpen[12] = {0x5a, 0xa5, 0x00, 0xe0, 0x7b, 0x01, 0x00, 0x28, 0, 0, 1, 0x33};
+    const uint8_t internalTemperature[12] = {0x5a, 0xa5, 0x00, 0x00, 0x80, 0xef, 0x0b, 0, 0x20, 0, 1, 0x34};
 
     const auto check = [](MeterFunction function, const uint8_t (&frame)[12], const char* text) {
         const auto result = decodeMeterReport(function, frame);
@@ -32,6 +36,12 @@ int main() {
     check(MeterFunction::Capacitance, capacitorNf, "60.45 nF");
     check(MeterFunction::Capacitance, capacitorUf, "228.3 uF");
     check(MeterFunction::Diode, diode, "0.630 V");
+    check(MeterFunction::Continuity, continuityShort, "0.17 Ohm");
+    check(MeterFunction::Temperature, internalTemperature, "30 C");
+    assert(decodeMeterReport(MeterFunction::Continuity, continuityOpen).status == DataStatus::Overload);
+    assert(decodeMeterReport(MeterFunction::Continuity, lowOhms).status == DataStatus::NoReading);
+    assert(decodeMeterReport(MeterFunction::Resistance, continuityShort).status == DataStatus::NoReading);
+    assert(decodeMeterReport(MeterFunction::Temperature, capacitorNf).status == DataStatus::NoReading);
     assert(decodeMeterReport(MeterFunction::VoltageDc, diode).status == DataStatus::NoReading);
     assert(decodeMeterReport(MeterFunction::Diode, negativeCell).status == DataStatus::NoReading);
     assert(decodeMeterReport(MeterFunction::VoltageDc, unverifiedVolts).status == DataStatus::NoReading);

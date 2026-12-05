@@ -3,7 +3,7 @@
 
 // SD7501/SD7502 transport and mux levels: OpenScope-2C53T e5fdee06679d,
 // firmware/src/drivers/fpga.c, fpga_meter_plan.c, and experiments EXP-23,
-// EXP-25, EXP-26 and EXP-71. Only the selector word has the AA 55 header.
+// EXP-25, EXP-26, EXP-205/206 and EXP-71. Only the selector word has the AA 55 header.
 namespace openosc::fnirsi {
 namespace {
 
@@ -52,7 +52,9 @@ constexpr ModePlan planFor(MeterFunction function) {
     case MeterFunction::VoltageDc:   return {0x0c, SpiEnable | 0x0bb};
     case MeterFunction::Resistance:  return {0x0b, SpiEnable | 0x0d7};
     case MeterFunction::Diode:       return {0x0e, SpiEnable | 0x068};
+    case MeterFunction::Continuity:  return {0x17, SpiEnable | 0x0ea}; // Stock mux arm 6.
     case MeterFunction::Capacitance: return {0x0a, SpiEnable | 0x0aa};
+    case MeterFunction::Temperature: return {0x12, SpiEnable | 0x0aa}; // Stock mux arm 5.
     default:                         return {};
     }
 }

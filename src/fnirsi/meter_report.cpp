@@ -65,15 +65,25 @@ MeterDisplay decodeMeterReport(MeterFunction function, const uint8_t (&frame)[12
         }
         break;
     case MeterFunction::Resistance:
-        if (!voltage && (flags & 0x20U) && (annunciator == 0 || annunciator == 0x40)) {
+        if (!voltage && (flags & 0x28U) == 0x20U && (annunciator == 0 || annunciator == 0x40)) {
             unit = annunciator == 0x40 || (flags & 0x04U) ? "kOhm" : "Ohm";
             if (flags & 0x04U) decimals = 1;
             else if (!point) decimals = lowRange ? 4 : annunciator == 0x40 ? 3 : 0;
         }
         break;
+    case MeterFunction::Continuity:
+        // EXP-205/206 captured shorted leads and OL with the 0x28 continuity status.
+        if (flags == 0x28U && frame[8] == 0 && frame[9] == 0 && annunciator == 0)
+            unit = "Ohm";
+        break;
     case MeterFunction::Capacitance:
         if (!voltage && flags == 0x10 && (annunciator == 0x10 || annunciator == 0x20))
             unit = annunciator == 0x10 ? "uF" : "nF";
+        break;
+    case MeterFunction::Temperature:
+        // EXP-205/206 captured the internal sensor, marked with extension 0x20.
+        if (!flags && frame[8] == 0x20U && frame[9] == 0 && annunciator == 0)
+            unit = "C";
         break;
     default:
         return {DataStatus::Unsupported, "Meter function unavailable"};
