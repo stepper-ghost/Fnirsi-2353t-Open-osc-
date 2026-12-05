@@ -11,7 +11,12 @@
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "nvs_flash.h"
+#include "sdkconfig.h"
 #include <cstdio>
+
+#if !CONFIG_IDF_TARGET_ESP32S3 || !CONFIG_SPIRAM_MODE_OCT
+#error The FNIRSI coprocessor targets ESP32-S3 with octal PSRAM
+#endif
 
 namespace {
 namespace link = fnirsi::link;
@@ -69,7 +74,8 @@ public:
                           unsigned(entropy[0]), unsigned(entropy[1]), unsigned(entropy[2]));
             if (!network_.setApPassword(secret, milliseconds())) return false;
         }
-        return ready_ = true;
+        ready_ = true;
+        return true;
     }
 
     void poll(uint32_t now) {
