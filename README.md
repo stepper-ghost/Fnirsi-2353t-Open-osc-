@@ -6,7 +6,7 @@ Alternative Open-Source-Firmware für das FNIRSI 2C53T (Oszilloskop, Multimeter 
 
 ## Ziel
 
-Die bereits entwickelte Hardwareansteuerung von OpenScope-2C53T nutzen und die erweiterten Funktionen sowie Bedienkonzepte von OpenOSC auf das FNIRSI portieren. Keine ungeprüfte Übernahme von ZOYI-Firmware oder Hardwaretreibern.
+OpenOSC vollständig als Hauptfirmware auf das FNIRSI 2C53T portieren. OpenScope-2C53T dient als Hardware- und Reverse-Engineering-Referenz und als Quelle geeigneter AT32-Treiber. OpenOSC-Anwendung, LVGL, Decoder, SCPI und Companion bleiben die Basis. Keine ungeprüfte Übernahme von ZOYI-Hardwaretreibern.
 
 ## Upstream-Projekte und Quellen
 
@@ -30,11 +30,11 @@ Die bereits entwickelte Hardwareansteuerung von OpenScope-2C53T nutzen und die e
 
 ## Architektur
 
-- **Hardwarebasis:** OpenScope-2C53T, AT32F403A, Cortex-M4F, 240 MHz, 224 KiB SRAM im erweiterten Speichermodus, Gowin FPGA.
+- **Hauptprojekt:** OpenOSC; **Hardware-Referenz:** OpenScope-2C53T, AT32F403A, Cortex-M4F, 240 MHz, 224 KiB SRAM im erweiterten Speichermodus, Gowin FPGA.
 - **Anwendung:** Hardwareunabhängige Messalgorithmen, Decoder, SCPI und Logger aus OpenOSC nach Quellcodeprüfung übernehmen oder adaptieren.
 - **HAL:** Einheitliche Schnittstellen für Samples, Zeitbasis, Trigger, Multimeter, Generator, Speicher, USB und Eingaben.
-- **UI:** Zunächst native OpenScope-Oberfläche; LVGL bzw. OpenOSC-Layout erst nach RAM-, Flash- und Performancevergleich entscheiden.
-- **Build:** Bestehendes OpenScope-Makefile und ARM-GNU-Toolchain zunächst beibehalten.
+- **UI:** OpenOSC-LVGL-Oberfläche mit partiellen RGB565-Puffern und Software-Rendering; kein STM32-DMA2D.
+- **Build:** Eigenes AT32-Target für OpenOSC; OpenScope-Makefile nur als Referenz für Toolchain, Startup und Guest-Image.
 
 OpenOSC ist für ZT703S/ZT706S entwickelt. Deren Firmware, Recovery-Bootloader und Flash-Adressen sind nicht direkt kompatibel.
 
@@ -72,7 +72,7 @@ Ausschließlich interner Einbau eines **ESP32-C3 SuperMini (4 MiB Flash)** nach 
 - ESP-Pinbelegung wie im Vorbild: GPIO4 = Empfang/Wake vom Messgerät, GPIO3 = Senden zum Messgerät.
 - Kein zusätzlicher Regler im bevorzugten Aufbau. Direkte Versorgung erst freigeben, wenn Spannungsstabilität, Leistungsreserve und WLAN-Stromspitzen messtechnisch bestätigt sind. Falls die Schiene ungeeignet ist, separate geschaltete 3,3-V-Versorgung als notwendige Abweichung dokumentieren.
 - Beim Ausschalten des Messgeräts muss der ESP vollständig stromlos werden. Rückspeisung über GPIO oder USB verhindern.
-- Bevorzugte MCU-Schnittstelle: UART4 mit Remap PA0/PA1; alternativ UART8 (PC2/PC3), sofern die tatsächliche Beschaltung und Zugänglichkeit nachgewiesen sind. SWD möglichst erhalten; vorhandene RX/TX-Pads der Multimeterkommunikation nicht verwenden.
+- Bevorzugte MCU-Schnittstelle: UART4 mit Remap PA0/PA1; UART8 auf PC2/PC3 ist ausgeschlossen: PC2 ist laut aktuellem OpenScope-Treiber Teil der Kanalumschaltung. Andere Pins erst nach Beschaltungsprüfung. SWD möglichst erhalten; vorhandene RX/TX-Pads der Multimeterkommunikation nicht verwenden.
 - Galvanische Trennung des Multimeters, Sicherheitsabstände und analoge Messqualität erhalten. Antennenposition, Bauraum und HF-Störeinflüsse prüfen.
 
 ### Firmware und Verhalten wie OpenOSC
@@ -98,6 +98,10 @@ Platinenrevision, freie UART-Pins und Lötpunkte, 3,3-V-Schiene unter WLAN-Spitz
 - [FNIRSI-Platinenrevisionen](https://github.com/DavidClawson/OpenScope-2C53T/blob/main/docs/board_revisions.md)
 - [AT32 Firmware Library](https://github.com/ArteryTek/AT32F403A_407_Firmware_Library)
 - [Espressif Hardware Design Guidelines](https://docs.espressif.com/projects/esp-hardware-design-guidelines/en/latest/esp32c3/)
+
+## Optionale RAM-Erweiterung
+
+APS6404L (8 MiB SPI-PSRAM) am SPI2-Bus neben W25Q128, mit eigenem CS. Nicht direkt adressierbar; nur blockbasierte Auslagerung von Messdaten, keine LVGL-Heap-Erweiterung. CS-Pin, exakte Bauteilvariante, elektrische Versorgung, Bus-Arbitrierung, Refresh-/Transaktionsgrenzen und Timing sind vor Einbau zu validieren. Die Basisfirmware muss auch ohne Erweiterung booten. Siehe [Portierungsanalyse](docs/PORTING.md).
 
 ## Entwicklungsregeln
 
