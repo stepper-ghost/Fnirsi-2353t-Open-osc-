@@ -14,6 +14,27 @@ inline void captureHeader(const scope::FrameMetadata &metadata, uint8_t (&header
             header[4 + field * 4 + byte] = uint8_t(fields[field] >> (byte * 8));
 }
 
+inline bool readCaptureHeader(const uint8_t (&header)[CaptureHeaderBytes], uint32_t capacity,
+                              scope::FrameMetadata &metadata) {
+    if (header[0] != 'O' || header[1] != 'S' || header[2] != 'C' || header[3] != '1') return false;
+    const auto get = [&](unsigned field) {
+        const auto *p = header + 4 + field * 4;
+        return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
+    };
+    const auto count = get(1);
+    const Rational rate{get(2), get(3)};
+    const auto timing = get(4);
+    if (!count || count > capacity || !rate.valid() || timing > 1) return false;
+    metadata = {};
+    metadata.sequence = get(0);
+    metadata.samples = metadata.ring = count;
+    metadata.samplesPerSecond = rate;
+    metadata.timingVerified = timing;
+    metadata.layout = scope::Layout::Linear;
+    metadata.correctParallelAdcGlitches = false;
+    return true;
+}
+
 template<class Write> bool writeCaptureSamples(const scope::FrameView &frame, Write &&write) {
     uint8_t chunk[1024];
     auto reader = frame.pairCursor();

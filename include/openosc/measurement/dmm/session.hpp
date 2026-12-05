@@ -138,6 +138,9 @@ private:
 class Session {
 public:
     bool accept(const uint8_t *packet, size_t bytes, uint64_t timestampUs, bool functionPending = false);
+    // Board adapters can supply a decoded result from another wire protocol.
+    bool acceptDecoded(Result candidate, bool functionPending = false);
+    void clearReadings();
     bool hold(bool enabled);
     bool held() const { return userHold_ || latest_.packetHold; }
     bool userHeld() const { return userHold_; }
@@ -243,6 +246,7 @@ public:
     bool awaitingFunction() const { return awaiting_; }
 
 private:
+    bool acceptResult(Result candidate, bool functionPending, bool settleResistance);
     void resetTemperatureReading(uint64_t nowUs);
     void trendClock(uint64_t nowUs) {
         // A manual HOLD that ended before this pass (both in one SCPI line) still breaks the trend.

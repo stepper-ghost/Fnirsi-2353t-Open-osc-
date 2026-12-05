@@ -74,7 +74,11 @@ CodeRange Levels::codes(const Settings &s) {
     return {0,4000};
 }
 const char *Levels::label(Level level) {
+#if defined(OPENOSC_FNIRSI_2C53T)
+    return nullptr;
+#else
     return level == Level::Low ? "1.0" : level == Level::Custom ? nullptr : "2.5";
+#endif
 }
 bool WaveTable::build(const Settings &settings, uint16_t *samples, size_t count) {
     if (!settings.valid() || settings.arbitrary() || !samples || count < 2 || count > 4096)

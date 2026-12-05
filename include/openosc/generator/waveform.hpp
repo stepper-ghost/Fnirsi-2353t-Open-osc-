@@ -5,6 +5,9 @@
 #include "openosc/settings/run_mode.hpp"
 #include <cstddef>
 #include <type_traits>
+#if defined(OPENOSC_FNIRSI_2C53T)
+#include "openosc/fnirsi/generator.hpp"
+#endif
 
 namespace openosc::generator {
 // Arbitrary (GitHub #175, docs/AWG.md): codes 0..4095 loaded from a CSV file or over SCPI, played at
@@ -73,8 +76,12 @@ public:
     // every frequency (Pwm). Every other output is DAC samples. OutputPlan, the driver and the UI
     // text all follow this one decision.
     static bool pwm(const Settings &settings) {
+#if defined(OPENOSC_FNIRSI_2C53T)
+        return false;
+#else
         return settings.shape == Shape::Square && settings.level == Level::Dedicated &&
                (settings.squareDrive == SquareDrive::Pwm || kilohertz(settings));
+#endif
     }
     // The factory's fixed caption of a profile, volts as text ("2.5": GEN 703S "VPP : 2.5V" and
     // main OUTPUT level 0; "1.0": level 1; nullptr: Custom). A UI text, never a measured amplitude.
@@ -107,7 +114,12 @@ struct DacCapabilities {
     // underran within 4 to 14 s, every 26 ticks in 3 s and every 27 in 25 s, while 31 and 32 streamed
     // for about a minute (build/reviews/issues-127-130). TIM6 runs at the core clock on every run mode
     // (APB1 = HCLK/2, timer x2).
-    static constexpr uint32_t MaximumSamplesPerSecond = 10000000, MinimumTimerTicks = 25, SlowProfileTimerTicks = 32;
+#if defined(OPENOSC_FNIRSI_2C53T)
+    static constexpr uint32_t MaximumSamplesPerSecond = fnirsi::MaximumGeneratorSampleRate;
+#else
+    static constexpr uint32_t MaximumSamplesPerSecond = 10000000;
+#endif
+    static constexpr uint32_t MinimumTimerTicks = 25, SlowProfileTimerTicks = 32;
     static constexpr unsigned MinimumPoints = 28, MaximumPoints = 1024;
     // The fewest timer ticks per DAC update at `timerHz`: 32 on the 200 MHz profile; on the others the
     // 10 MS/s ceiling, at least MinimumTimerTicks (280 MHz: 28, 360 MHz: 36).
@@ -122,6 +134,9 @@ struct DacCapabilities {
     // (a Dedicated square is TIM13 PWM from 1 kHz: not limited by the stream). `timerHz` 0: the highest
     // of any run mode (what a stored setting may hold; the profile running decides whether it plays).
     static uint64_t maximumMillihertz(Shape shape, Level level = Level::Dedicated, uint32_t timerHz = 0) {
+#if defined(OPENOSC_FNIRSI_2C53T)
+        return unsigned(shape) < ShapeCount ? uint64_t(MaximumSamplesPerSecond) * 1000 / fnirsi::GeneratorWavePoints : 0;
+#else
         if (!timerHz) { // The highest of any run mode.
             uint64_t highest = 0;
             for (const auto &mode : RunModes) {
@@ -147,6 +162,7 @@ struct DacCapabilities {
         const uint64_t stream = uint64_t(timerHz) * 1000 / (uint64_t(minimumDivider(timerHz)) * MinimumPoints);
         const uint64_t own = shape == Shape::Square ? 100000000 : maxima[unsigned(shape)];
         return own < stream ? own : stream;
+#endif
     }
     static bool duty(Shape shape) { return shape == Shape::Square; }
     static uint16_t amplitudeLimitMillivolts(Shape, uint64_t) { return 5000; } // Not used: the module's field is kept as stored.
@@ -169,9 +185,13 @@ struct DacArbitraryLimits {
     static constexpr i18n::TextId TooFew = i18n::TextId::AwgFewerThan2, TooMany = i18n::TextId::AwgMoreThan1024;
     // `timerHz` 0: the highest of any run mode (what a stored setting may hold).
     static uint32_t maximumSamplesPerSecond(uint32_t timerHz = 0) {
+#if defined(OPENOSC_FNIRSI_2C53T)
+        return MaximumSamplesPerSecond;
+#else
         if (!timerHz) return MaximumSamplesPerSecond;
         const uint32_t rate = timerHz / DacCapabilities::minimumDivider(timerHz);
         return rate < MaximumSamplesPerSecond ? rate : MaximumSamplesPerSecond;
+#endif
     }
     static bool rate(uint32_t samplesPerSecond, uint32_t timerHz = 0) {
         return samplesPerSecond >= MinimumSamplesPerSecond && samplesPerSecond <= maximumSamplesPerSecond(timerHz);

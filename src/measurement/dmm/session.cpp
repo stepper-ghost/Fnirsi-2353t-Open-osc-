@@ -204,9 +204,31 @@ bool Session::accept(const uint8_t *packet, size_t bytes, uint64_t timestampUs, 
         return false; // Nothing else changes.
     }
     candidate.timestampUs = timestampUs;
-    candidate.sequence = ++sequence_;
     rawBytes_ = uint8_t(bytes < sizeof raw_ ? bytes : sizeof raw_);
     std::memcpy(raw_, packet, rawBytes_);
+    return acceptResult(candidate, functionPending, true);
+}
+bool Session::acceptDecoded(Result candidate, bool functionPending) {
+    rawBytes_ = 0;
+    return acceptResult(candidate, functionPending, false);
+}
+void Session::clearReadings() {
+    hold(false);
+    relative_.clear();
+    detector_.cancel();
+    reselect();
+    latest_ = shown_ = held_ = {};
+    frozen_ = contextKnown_ = false;
+    function_ = ~0U;
+    rawBytes_ = 0;
+    freshFromUs_ = 0;
+    trendPaused_ = trendHoldSeen_ = false;
+    liveAnchorUs_ = trendAnchorUs_ = 0;
+    resetCharge();
+}
+bool Session::acceptResult(Result candidate, bool functionPending, bool settleResistance) {
+    candidate.sequence = ++sequence_;
+    const uint64_t timestampUs = candidate.timestampUs;
     latest_ = candidate;
     trendClock(timestampUs); // The DMM's own HOLD starts or ends with this packet.
     // Keep the wire result for DMM command confirmation. The rest of the session works in the
@@ -226,7 +248,7 @@ bool Session::accept(const uint8_t *packet, size_t bytes, uint64_t timestampUs, 
     // After a resistance overload, settling readings are skipped: nothing below sees them (display, hold
     // mode, statistics, trend). Under HOLD the settling waits, as the factory decodes nothing then.
     if (functionChanged) settle_.clear();
-    if (settle_.skip(candidate, userHold_ || candidate.packetHold)) return true;
+    if (settleResistance && settle_.skip(candidate, userHold_ || candidate.packetHold)) return true;
     shown_ = candidate;
     detector_.observe(candidate, {relative_.active() && !functionChanged, candidate.packetHold,
                                   functionPending || (awaiting_ && !settles)});
@@ -273,7 +295,7 @@ bool Session::hold(bool enabled) {
     return true;
 }
 DataStatus Session::status(uint64_t nowUs, uint64_t staleAfterUs) const {
-    if (!sequence_)
+    if (!latest_.sequence)
         return DataStatus::NoData;
     if (nowUs < latest_.timestampUs || nowUs - latest_.timestampUs > staleAfterUs || latest_.timestampUs < freshFromUs_)
         return DataStatus::Stale;

@@ -1,4 +1,5 @@
 #include "openosc/fnirsi/board.hpp"
+#include "openosc/fnirsi/bode.hpp"
 #include "openosc/fnirsi/capture_record.hpp"
 #include "openosc/fnirsi/coprocessor.hpp"
 #include "openosc/fnirsi/generator.hpp"
@@ -14,6 +15,7 @@
 #include "openosc/decode/job.hpp"
 #include "openosc/decode/export/csv_stream.hpp"
 #include "openosc/generator/arbitrary.hpp"
+#include "openosc/generator/capabilities.hpp"
 #include "openosc/measurement/dmm/function.hpp"
 #include "openosc/scpi/engine.hpp"
 #include "openosc/storage/layout.hpp"
@@ -57,11 +59,13 @@ struct ExtensionReply {
 };
 DataStatus acquisition = DataStatus::NoData;
 bool held = false, fft = false;
+scope::FrameView recalledFrame;
+uint16_t recalledSamples[AcquisitionSamples];
 enum class Instrument { Scope, Meter, Generator };
 Instrument instrument = Instrument::Scope;
 MeterFunction meterFunction = MeterFunction::VoltageDc;
 using Wave = generator::Shape;
-constexpr unsigned WavePoints = 64;
+constexpr unsigned WavePoints = GeneratorWavePoints;
 constexpr uint32_t MaximumGeneratorFrequency = MaximumGeneratorSampleRate / WavePoints;
 generator::Settings generatorPreset = [] {
     generator::Settings settings;
@@ -92,6 +96,13 @@ uint32_t radioAt = 0, radioStatusAt = 0;
 unsigned radioFailures = 0;
 bool renderNext = true;
 uint32_t lastShown = 0;
+scope::BodeSettings bodeSettings = [] {
+    scope::BodeSettings settings;
+    settings.stopMillihertz = 1000000;
+    return settings;
+}();
+uint32_t bodeRevision;
+bool bodeVisible;
 
 constexpr const char *Protocols[] = {
     "OFF", "UART", "I2C", "SPI", "LIN", "CAN", "RS232", "RS485",
@@ -134,13 +145,23 @@ void setProtocol(Protocol protocol) {
     renderNext = true;
 }
 
-void setHeld(bool value) { held = value; }
+scope::FrameView scopeFrame() { return recalledFrame.valid() ? recalledFrame : acquisitionFrame(); }
+void resetRecord();
+
+bool bodeActive() { return bodeSnapshot().running(); }
+
+void setHeld(bool value) {
+    held = value;
+    if (!held && recalledFrame.valid()) {
+        recalledFrame = {};
+        storage = "Live capture";
+        resetRecord();
+    }
+}
 DataStatus meterState = DataStatus::NoData;
-dmm::Result meterLive, meterHeld;
-dmm::RelativeReading meterRelative;
-dmm::Statistics meterStats;
-bool meterHolding;
-uint32_t meterSequence;
+dmm::Session meterSession;
+uint64_t meterNowUs;
+uint32_t meterSequence, previousTick;
 
 void resetRecord() {
     decode.invalidate();
@@ -149,8 +170,81 @@ void resetRecord() {
     renderNext = true;
 }
 
+bool beginBode(const scope::BodeSettings &settings) {
+    if (instrument != Instrument::Scope || held || acquisitionSingleComplete() || bodeActive()) return false;
+    resetRecord();
+    if (startBode(settings) != DataStatus::Ok) {
+        storage = "Bode needs calibrated live CH1/CH2";
+        return false;
+    }
+    bodeSettings = settings;
+    ++bodeRevision;
+    bodeVisible = true;
+    storage = "Bode sweep active";
+    return true;
+}
+
+void endBode() {
+    if (!bodeActive()) return;
+    cancelBode();
+    resetRecord();
+    storage = bodeSnapshot().status == DataStatus::HardwareError ? "Bode hardware error" : "Bode sweep cancelled";
+}
+
+template<class Read> bool recallCapture(Read read, uint32_t fileBytes = 0) {
+    if (instrument != Instrument::Scope) return false;
+    scope::FrameMetadata metadata;
+    uint8_t header[CaptureHeaderBytes];
+    if (!read(0, header, sizeof header) || !readCaptureHeader(header, AcquisitionSamples, metadata)) return false;
+    const uint32_t payloadBytes = 2 * metadata.samples;
+    if (fileBytes && fileBytes != payloadBytes + CaptureHeaderBytes) return false;
+    uint8_t payload[2 * AcquisitionSamples];
+    for (uint32_t offset = 0; offset < payloadBytes; offset += 1024) {
+        if (!read(CaptureHeaderBytes + offset, payload + offset, std::min<uint32_t>(1024, payloadBytes - offset))) return false;
+        feedWatchdog();
+    }
+    resetRecord();
+    for (unsigned i = 0; i < metadata.samples; ++i)
+        recalledSamples[i] = uint16_t(payload[2 * i]) | (uint16_t(payload[2 * i + 1]) << 8);
+    const uint16_t *banks[4]{recalledSamples};
+    recalledFrame = {metadata, banks, metadata.samples};
+    setHeld(true);
+    storage = "Saved capture | Run for live";
+    return recalledFrame.valid();
+}
+
+bool recallMemory(uint32_t address) {
+    uint32_t capacity;
+    if (!connected || !memoryCapacity(capacity) || address >= capacity) return false;
+    return recallCapture([&](uint32_t offset, uint8_t *bytes, uint32_t count) {
+        return offset <= capacity - address && count <= capacity - address - offset
+            && memoryRead(address + offset, bytes, count);
+    });
+}
+
+bool recallLocal(const localFiles::Entry &entry) {
+    return entry.bytes >= CaptureHeaderBytes && recallCapture([&](uint32_t offset, uint8_t *bytes, uint32_t count) {
+        size_t received = 0;
+        return localFiles::read(entry.name, offset, bytes, count, received) == localFiles::Status::Ok && received == count;
+    }, entry.bytes);
+}
+
+bool findLocalCapture(const char *name, localFiles::Entry &entry) {
+    struct Selection { const char *name; localFiles::Entry *entry; } selection{name, &entry};
+    return localFiles::visit([](const localFiles::Entry &candidate, void *context) {
+        const auto &target = *static_cast<const Selection *>(context);
+        if (*target.name) {
+            if (strcasecmp(candidate.name, target.name)) return true;
+            *target.entry = candidate;
+            return false;
+        }
+        if (std::strcmp(candidate.name, target.entry->name) > 0) *target.entry = candidate;
+        return true;
+    }, &selection) == localFiles::Status::Ok && *entry.name;
+}
+
 bool applyTimebase(uint8_t code) {
-    if (instrument != Instrument::Scope || setAcquisitionTimebase(code) != DataStatus::Ok) return false;
+    if (instrument != Instrument::Scope || bodeActive() || setAcquisitionTimebase(code) != DataStatus::Ok) return false;
     timebase = code;
     resetRecord();
     return true;
@@ -191,7 +285,7 @@ bool saveFrame(const scope::FrameView &frame, uint32_t address) {
 bool saveLocal() {
     localFiles::Entry file;
     if (instrument != Instrument::Scope) return false;
-    const auto status = localFiles::save(acquisitionFrame(), file);
+    const auto status = localFiles::save(scopeFrame(), file);
     switch (status) {
     case localFiles::Status::Ok:
         std::snprintf(fileSaved, sizeof fileSaved, "Flash: %s", file.name);
@@ -206,7 +300,7 @@ bool saveLocal() {
 }
 
 bool applyTriggerLevel(int16_t value) {
-    if (instrument != Instrument::Scope || setAcquisitionTriggerLevel(value) != DataStatus::Ok) return false;
+    if (instrument != Instrument::Scope || bodeActive() || setAcquisitionTriggerLevel(value) != DataStatus::Ok) return false;
     triggerLevel = value;
     triggerLevelKnown = true;
     resetRecord();
@@ -214,7 +308,7 @@ bool applyTriggerLevel(int16_t value) {
 }
 
 bool applyAcquisitionSettings(const AcquisitionSettings &settings) {
-    if (instrument != Instrument::Scope || configureAcquisition(settings) != DataStatus::Ok) return false;
+    if (instrument != Instrument::Scope || bodeActive() || configureAcquisition(settings) != DataStatus::Ok) return false;
     timebase = settings.timebase;
     triggerLevel = settings.triggerLevel;
     triggerLevelKnown = true;
@@ -223,39 +317,30 @@ bool applyAcquisitionSettings(const AcquisitionSettings &settings) {
 }
 
 void returnToScope() {
+    endBode();
     if (instrument == Instrument::Meter) stopMeter();
     if (instrument == Instrument::Generator) stopGenerator();
     instrument = Instrument::Scope;
-    held = false;
+    setHeld(false);
     resetRecord();
     acquisition = resumeAcquisition();
 }
 
-constexpr MeterFunction MeterModes[] = {MeterFunction::VoltageDc, MeterFunction::Resistance,
-                                        MeterFunction::Diode, MeterFunction::Capacitance,
-                                        MeterFunction::Continuity, MeterFunction::Temperature};
-constexpr const char *MeterNames[] = {"Multimeter | DC voltage", "Multimeter | Resistance",
-                                     "Multimeter | Diode", "Multimeter | Capacitance",
-                                     "Multimeter | Continuity", "Multimeter | Internal temperature"};
-constexpr unsigned MeterModeCount = sizeof MeterModes / sizeof *MeterModes;
+constexpr const char *MeterNames[] = {"Multimeter | Auto", "Multimeter | DC voltage", "Multimeter | AC voltage",
+    "Multimeter | Resistance", "Multimeter | Diode", "Multimeter | Continuity", "Multimeter | Capacitance",
+    "Multimeter | DC current", "Multimeter | AC current", "Multimeter | DC milliamps",
+    "Multimeter | AC milliamps", "Multimeter | Internal temperature"};
+constexpr unsigned MeterModeCount = unsigned(MeterFunction::Temperature) + 1;
 static_assert(sizeof MeterNames / sizeof *MeterNames == MeterModeCount);
-
-unsigned meterModeIndex(MeterFunction function) {
-    unsigned index = 0;
-    while (index < MeterModeCount && MeterModes[index] != function) ++index;
-    return index;
-}
 
 bool enterMeter(MeterFunction function) {
     if (!meterFunctionSupported(function)) return false;
+    endBode();
     if (instrument == Instrument::Generator) stopGenerator();
     if (instrument == Instrument::Meter) stopMeter();
     if (!startMeter(function)) { returnToScope(); return false; }
-    meterState = DataStatus::NoData;
-    meterLive = meterHeld = {};
-    meterHolding = false;
-    meterRelative.clear();
-    meterStats.reset();
+    meterState = DataStatus::Busy;
+    meterSession.clearReadings();
     meterSequence = meterReadingSequence();
     meterFunction = function;
     instrument = Instrument::Meter;
@@ -264,44 +349,72 @@ bool enterMeter(MeterFunction function) {
 
 void updateMeter(uint32_t now) {
     meterState = serviceMeter(now);
+    meterSession.service(meterNowUs);
     if (meterReadingSequence() == meterSequence) return;
     meterSequence = meterReadingSequence();
-    meterLive = {};
-    meterLive.sequence = meterSequence;
-    meterLive.timestampUs = uint64_t(meterReadingTimeMs()) * 1000;
-    meterLive.primary.status = meterState;
-    switch (meterFunction) {
-    case MeterFunction::VoltageDc: meterLive.kind = dmm::Kind::Dc; break;
-    case MeterFunction::Resistance: meterLive.kind = dmm::Kind::Resistance; break;
-    case MeterFunction::Diode: meterLive.kind = dmm::Kind::Diode; break;
-    case MeterFunction::Capacitance: meterLive.kind = dmm::Kind::Capacitance; break;
-    case MeterFunction::Continuity: meterLive.kind = dmm::Kind::Continuity; break;
+    const auto &report = meterResult();
+    dmm::Result reading;
+    reading.timestampUs = meterNowUs - uint64_t(now - meterReadingTimeMs()) * 1000;
+    reading.primary.status = report.status;
+    switch (report.function) {
+    case MeterFunction::VoltageDc: case MeterFunction::CurrentDc: case MeterFunction::MilliampsDc:
+        reading.kind = dmm::Kind::Dc; break;
+    case MeterFunction::VoltageAc: case MeterFunction::CurrentAc: case MeterFunction::MilliampsAc:
+        reading.kind = dmm::Kind::Ac; break;
+    case MeterFunction::Resistance: reading.kind = dmm::Kind::Resistance; break;
+    case MeterFunction::Diode: reading.kind = dmm::Kind::Diode; break;
+    case MeterFunction::Capacitance: reading.kind = dmm::Kind::Capacitance; break;
+    case MeterFunction::Continuity: reading.kind = dmm::Kind::Continuity; break;
     default: break;
     }
-    if (meterState != DataStatus::Ok) return;
-    const auto text = meterReading();
-    const auto *separator = std::strchr(text, ' ');
-    if (!separator || size_t(separator - text) >= sizeof meterLive.mainText) {
-        meterLive.primary.status = DataStatus::InvalidPacket;
-        return;
+    reading.currentInput = report.function == MeterFunction::CurrentDc || report.function == MeterFunction::CurrentAc
+        || report.function == MeterFunction::MilliampsDc || report.function == MeterFunction::MilliampsAc;
+    const char *unit = "";
+    switch (report.unit) {
+    case MeterUnit::Volt: unit = "V"; break;
+    case MeterUnit::Ampere: unit = "A"; break;
+    case MeterUnit::Milliampere: unit = "mA"; break;
+    case MeterUnit::Ohm: unit = "Ohm"; break;
+    case MeterUnit::KiloOhm: unit = "kOhm"; break;
+    case MeterUnit::MegaOhm: unit = "MOhm"; break;
+    case MeterUnit::Nanofarad: unit = "nF"; break;
+    case MeterUnit::Microfarad: unit = "uF"; break;
+    case MeterUnit::Celsius: unit = "degC"; break;
+    default: break;
     }
-    std::memcpy(meterLive.mainText, text, size_t(separator - text));
-    const char *unit = separator + 1;
-    if (meterFunction == MeterFunction::VoltageDc) unit = "V";
-    if (meterFunction == MeterFunction::Temperature) unit = "degC";
-    std::snprintf(meterLive.unit, sizeof meterLive.unit, "%s", unit);
-    std::snprintf(meterLive.rawUnit, sizeof meterLive.rawUnit, "%s", unit);
-    const char *point = std::strchr(meterLive.mainText, '.');
-    meterLive.decimals = point ? std::strlen(point + 1) : 0;
-    if (!UnitParser::parse(meterLive.mainText, unit, meterLive.primary)) {
-        meterLive.primary.status = DataStatus::InvalidPacket;
-        return;
+    std::snprintf(reading.unit, sizeof reading.unit, "%s", unit);
+    std::snprintf(reading.rawUnit, sizeof reading.rawUnit, "%s", unit);
+    if (report.status == DataStatus::Ok) {
+        reading.decimals = report.decimals;
+        reading.rawMagnitude = uint32_t(std::abs(int64_t(report.mantissa)));
+        const double magnitude = report.mantissa / std::pow(10., report.decimals);
+        if (!Decimal::fixed(magnitude, report.decimals, reading.mainText, sizeof reading.mainText)
+            || !UnitParser::parse(reading.mainText, unit, reading.primary))
+            reading.primary.status = DataStatus::InvalidPacket;
+    } else if (report.status == DataStatus::Overload) {
+        NumericValue nominal;
+        if (UnitParser::parse("1", unit, nominal)) reading.primary.quantity = nominal.quantity;
+        std::snprintf(reading.mainText, sizeof reading.mainText, "OL");
     }
-    meterStats.push(meterLive.primary);
+    if (report.frequencyHz) {
+        reading.secondary = {double(report.frequencyHz), Quantity::Frequency, DataStatus::Ok};
+        std::snprintf(reading.secondaryText, sizeof reading.secondaryText, "%u Hz", unsigned(report.frequencyHz));
+    }
+    meterSession.acceptDecoded(reading);
+}
+
+bool setMeterHold(bool enabled) {
+    if (instrument != Instrument::Meter) return false;
+    if (!enabled) {
+        meterSession.cancelHold();
+        return meterSession.hold(false);
+    }
+    return meterSession.holdCycle().settings().mode == dmm::HoldMode::Manual
+        ? meterState == DataStatus::Ok && meterSession.hold(true) : meterSession.armHold(meterNowUs);
 }
 
 bool generatorRequest(const generator::Settings &settings, bool enable) {
-    if (!settings.valid() || generator::Levels::pwm(settings)
+    if (bodeActive() || !settings.valid() || settings.squareDrive == generator::SquareDrive::Pwm
         || settings.arbitrarySamplesPerSecond > MaximumGeneratorSampleRate) return false;
     Rational rate = {settings.arbitrarySamplesPerSecond, 1};
     if (!settings.arbitrary() && (!settings.frequencyHz.scaled(WavePoints, 1, rate)
@@ -334,11 +447,62 @@ bool startWave(uint32_t frequency, Wave shape) {
     return generatorRequest(settings, true);
 }
 
+void adjustGenerator(UiAction input) {
+    if (instrument != Instrument::Generator) return;
+    const bool playing = generatorStatus == DataStatus::Ok;
+    auto settings = generatorPreset;
+    switch (input) {
+    case UiAction::GeneratorOutputToggle:
+        if (playing) {
+            stopGenerator();
+            generatorStatus = DataStatus::NoData;
+        } else generatorRequest(settings, true);
+        return;
+    case UiAction::GeneratorNextShape:
+        settings.shape = Wave((unsigned(settings.shape) + 1) % (arbitrary.loaded() ? generator::ShapeCount : generator::StandardShapes));
+        break;
+    case UiAction::GeneratorFrequencyDown:
+    case UiAction::GeneratorFrequencyUp: {
+        const auto value = int64_t(generator::Tuning::value(settings));
+        const auto step = std::max<int64_t>(settings.arbitrary() ? 1000 : 1, value / 10);
+        const auto requested = input == UiAction::GeneratorFrequencyUp ? value + step : value - step;
+        generator::Tuning::set(settings, uint64_t(std::clamp(requested,
+            int64_t(generator::Tuning::minimum(settings)), int64_t(generator::Tuning::maximum(settings, CoreClockHz)))));
+        break;
+    }
+    case UiAction::GeneratorDutyDown:
+    case UiAction::GeneratorDutyUp:
+        if (settings.shape != Wave::Square) return;
+        settings.dutyPermille = uint16_t(std::clamp(int(settings.dutyPermille) +
+            (input == UiAction::GeneratorDutyUp ? 50 : -50), 0, 1000));
+        break;
+    case UiAction::GeneratorLevelDown:
+    case UiAction::GeneratorLevelUp: {
+        if (settings.arbitrary()) return;
+        const auto codes = generator::Levels::codes(settings);
+        const int center = (int(codes.minimum) + codes.maximum) / 2;
+        const int limit = std::min(center, 4095 - center);
+        const int radius = std::clamp((int(codes.maximum) - codes.minimum) / 2 +
+            (input == UiAction::GeneratorLevelUp ? 64 : -64), 0, limit);
+        settings.level = generator::Level::Custom;
+        settings.minimumCode = uint16_t(center - radius);
+        settings.maximumCode = uint16_t(center + radius);
+        break;
+    }
+    default: return;
+    }
+    generatorRequest(settings, playing);
+}
+
 void adjust(bool increase) {
     if (instrument == Instrument::Scope) changeTimebase(increase);
     if (instrument == Instrument::Meter) {
-        const unsigned next = (meterModeIndex(meterFunction) + (increase ? 1 : MeterModeCount - 1)) % MeterModeCount;
-        enterMeter(MeterModes[next]);
+        const unsigned step = increase ? 1 : MeterModeCount - 1;
+        unsigned next = unsigned(meterFunction);
+        do {
+            next = (next + step) % MeterModeCount;
+        } while (next != unsigned(meterFunction) && !meterFunctionSupported(MeterFunction(next)));
+        if (next != unsigned(meterFunction)) enterMeter(MeterFunction(next));
     }
     if (instrument == Instrument::Generator && !generatorPreset.arbitrary()) {
         const auto current = uint32_t(generatorPreset.frequencyHz.value() + 0.5);
@@ -349,10 +513,16 @@ void adjust(bool increase) {
 }
 
 void action(UiAction input) {
+    if (bodeActive() && input == UiAction::ToggleHold) { endBode(); return; }
+    if (bodeVisible && input == UiAction::ToggleHold) { bodeVisible = false; return; }
+    if (bodeActive() && input != UiAction::PowerOff && input != UiAction::BodeToggle) return;
     switch (input) {
     case UiAction::ToggleHold:
         if (instrument != Instrument::Scope) break;
-        if (acquisitionSingleComplete() && armAcquisition() == DataStatus::Ok) setHeld(false);
+        if (recalledFrame.valid()) {
+            if (!acquisitionSingleComplete() || armAcquisition() == DataStatus::Ok) setHeld(false);
+        }
+        else if (acquisitionSingleComplete() && armAcquisition() == DataStatus::Ok) setHeld(false);
         else setHeld(!held);
         break;
     case UiAction::TimebaseSlower: adjust(false); break;
@@ -360,11 +530,22 @@ void action(UiAction input) {
     case UiAction::SelectCh1: channel = 0; setProtocol(decode.settings().protocol); break;
     case UiAction::SelectCh2: channel = 1; setProtocol(decode.settings().protocol); break;
     case UiAction::ToggleFft: fft = !fft; renderNext = true; break;
+    case UiAction::BodeToggle:
+        if (bodeActive()) endBode();
+        else beginBode(bodeSettings);
+        break;
     case UiAction::NextDecoder: setProtocol(Protocol((unsigned(decode.settings().protocol) + 1) % unsigned(Protocol::Count))); break;
     case UiAction::SaveCapture:
-        if (connected) saveFrame(acquisitionFrame(), nextRecord);
+        if (connected) saveFrame(scopeFrame(), nextRecord);
         else saveLocal();
         break;
+    case UiAction::RecallCapture: {
+        localFiles::Entry entry;
+        if (instrument != Instrument::Scope) break;
+        if (lastRecord != UINT32_MAX && recallMemory(lastRecord)) break;
+        if (!findLocalCapture("", entry) || !recallLocal(entry)) storage = "No saved capture available";
+        break;
+    }
     case UiAction::RefreshScope: renderNext = true; break;
     case UiAction::TriggerLevelUp: applyTriggerLevel(int16_t(std::min(126, triggerLevel + 1))); break;
     case UiAction::TriggerLevelDown: applyTriggerLevel(int16_t(std::max(-127, triggerLevel - 1))); break;
@@ -406,11 +587,43 @@ void action(UiAction input) {
         if (instrument == Instrument::Meter) returnToScope();
         else enterMeter(meterFunction);
         break;
+    case UiAction::MeterHoldToggle:
+        setMeterHold(!meterSession.holding() && !meterSession.holdCycle().active());
+        break;
+    case UiAction::MeterRelativeToggle:
+        if (instrument == Instrument::Meter) meterSession.relative(!meterSession.relative().active());
+        break;
+    case UiAction::MeterStatsReset:
+        if (instrument == Instrument::Meter) meterSession.resetStatistics();
+        break;
+    case UiAction::MeterNextHoldMode:
+        if (instrument == Instrument::Meter) {
+            auto settings = meterSession.holdCycle().settings();
+            settings.mode = dmm::HoldMode((unsigned(settings.mode) + 1) % unsigned(dmm::HoldMode::Count));
+            meterSession.hold(false);
+            meterSession.configureHold(settings);
+        }
+        break;
     case UiAction::ToggleGenerator:
         if (instrument == Instrument::Generator) returnToScope();
-        else generatorRequest(generatorPreset, true);
+        else {
+            if (instrument == Instrument::Meter) stopMeter();
+            instrument = Instrument::Generator;
+            generatorStatus = DataStatus::NoData;
+        }
+        break;
+    case UiAction::GeneratorOutputToggle:
+    case UiAction::GeneratorNextShape:
+    case UiAction::GeneratorFrequencyDown:
+    case UiAction::GeneratorFrequencyUp:
+    case UiAction::GeneratorDutyDown:
+    case UiAction::GeneratorDutyUp:
+    case UiAction::GeneratorLevelDown:
+    case UiAction::GeneratorLevelUp:
+        adjustGenerator(input);
         break;
     case UiAction::PowerOff:
+        endBode();
         if (instrument == Instrument::Generator) stopGenerator();
         if (instrument == Instrument::Meter) stopMeter();
         if (connected) command(radio::Command::Sleep, nullptr, 0);
@@ -421,7 +634,7 @@ void action(UiAction input) {
 
 void waveform(ExtensionReply &io, const char *argument) {
     uint32_t first;
-    const auto frame = acquisitionFrame();
+    const auto frame = scopeFrame();
     if (!number(argument, first)) { io.error = -222; return; }
     if (instrument != Instrument::Scope || !frame.valid() || first >= frame.metadata().samples) { io.error = -230; return; }
     auto cursor = frame.cursor(scope::Channel(channel), first);
@@ -514,7 +727,7 @@ bool calibrate(const char *text) {
 }
 
 void measureVolts(ExtensionReply &io) {
-    const auto frame = acquisitionFrame();
+    const auto frame = scopeFrame();
     if (instrument != Instrument::Scope || !frame.valid()) { io.error = -230; return; }
     const auto stats = readScopeMeasurements(frame, scope::Channel(channel));
     const auto &scale = frame.metadata().channels[channel];
@@ -546,7 +759,7 @@ void dispatch(ExtensionReply &io, const scpi::Command &q) {
     else if (!q.query && same(h, "STOP")) setHeld(true);
     else if (q.query && same(h, "ACQ:STATE")) io.response("%u\n", unsigned(acquisition));
     else if (q.query && same(h, "WAV:LEG:PRE")) {
-        const auto frame = acquisitionFrame();
+        const auto frame = scopeFrame();
         if (instrument != Instrument::Scope || !frame.valid()) io.error = -230;
         else {
             const auto &m = frame.metadata();
@@ -569,7 +782,7 @@ void dispatch(ExtensionReply &io, const scpi::Command &q) {
         if (!triggerLevelKnown) io.error = -230;
         else io.response("%d\n", int(triggerLevel));
     } else if (q.query && same(h, "MEAS:RAW")) {
-        const auto frame = acquisitionFrame();
+        const auto frame = scopeFrame();
         if (instrument != Instrument::Scope || !frame.valid()) io.error = -230;
         else {
             const auto stats = readScopeMeasurements(frame, scope::Channel(channel));
@@ -592,7 +805,7 @@ void dispatch(ExtensionReply &io, const scpi::Command &q) {
         fft = same(q.argument, "1");
         renderNext = true;
     } else if (q.query && same(h, "FFT:PEAK")) {
-        const auto frame = acquisitionFrame();
+        const auto frame = scopeFrame();
         if (instrument == Instrument::Scope && fft && frame.valid() && frame.metadata().timingVerified && spectrum.result.hasPeak) {
             const auto peak = spectrum.result.peakHz;
             io.response("%lu\n", static_cast<unsigned long>(peak + 0.5));
@@ -629,7 +842,11 @@ void dispatch(ExtensionReply &io, const scpi::Command &q) {
     } else if (!q.query && same(h, "MEM:SAVE")) {
         uint32_t address = nextRecord;
         if (*q.argument && !number(q.argument, address)) io.error = -222;
-        else if (!saveFrame(acquisitionFrame(), address)) io.error = -230;
+        else if (!saveFrame(scopeFrame(), address)) io.error = -230;
+    } else if (!q.query && same(h, "MEM:RECALL")) {
+        uint32_t address = lastRecord;
+        if ((*q.argument && !number(q.argument, address)) || address == UINT32_MAX) io.error = -222;
+        else if (!recallMemory(address)) io.error = -230;
     } else if (q.query && same(h, "MEM:LAST")) {
         if (lastRecord == UINT32_MAX) io.error = -230;
         else io.response("%lu\n", static_cast<unsigned long>(lastRecord));
@@ -655,10 +872,30 @@ void dispatch(ExtensionReply &io, const scpi::Command &q) {
     else if (!q.query && same(h, "FILE:SAVE")) {
         if (*q.argument) io.error = -222;
         else if (!saveLocal()) io.error = -250;
+    } else if (!q.query && same(h, "FILE:RECALL")) {
+        localFiles::Entry entry;
+        if (!findLocalCapture(q.argument, entry) || !recallLocal(entry)) io.error = -230;
     } else if (q.query && same(h, "FILE:CAT")) fileCatalog(io, q.argument);
     else if (q.query && same(h, "FILE:DATA")) fileData(io, q.argument);
     else if (!q.query && same(h, "FILE:DEL")) {
         if (localFiles::remove(q.argument) != localFiles::Status::Ok) io.error = -250;
+    } else if (io.calibrationRead && instrument == Instrument::Scope && same(h, "CAL:REF:RAW")) {
+        const auto selected = scope::Channel(channel);
+        if (q.query) {
+            AcquisitionReference reference;
+            if (acquisitionReference(selected, reference))
+                io.response("%u,%u\n", unsigned(reference.code), unsigned(reference.overridden));
+            else io.error = -230;
+        } else {
+            uint32_t code;
+            if (!number(q.argument, code) || code > 4095) io.error = -222;
+            else if (setAcquisitionReferenceCode(selected, uint16_t(code)) != DataStatus::Ok) io.error = -221;
+            else resetRecord();
+        }
+    } else if (!q.query && io.calibrationRead && instrument == Instrument::Scope && same(h, "CAL:REF:DEF")) {
+        if (*q.argument) io.error = -108;
+        else if (resetAcquisitionReference(scope::Channel(channel)) != DataStatus::Ok) io.error = -221;
+        else resetRecord();
     } else if (q.query && io.calibrationRead && same(h, "CAL:FACT:CRC")) {
         const auto *page = reinterpret_cast<const void *>(FactoryCalibrationAddress);
         io.response("%08lX\n", static_cast<unsigned long>(Crc32::compute(page, FactoryCalibrationBytes)));
@@ -747,6 +984,7 @@ public:
         if (mode == MeasurementMode::Oscilloscope) { returnToScope(); return true; }
         if (mode == MeasurementMode::Multimeter) return enterMeter(meterFunction);
         if (mode != MeasurementMode::Generator) return false;
+        endBode();
         if (instrument == Instrument::Meter) { stopMeter(); instrument = Instrument::Scope; }
         instrument = Instrument::Generator;
         generatorStatus = DataStatus::NoData;
@@ -781,7 +1019,7 @@ public:
         auto settings = acquisitionSettings();
         bool found = request.timebaseNs == timePerDivision(settings.timebase);
         if (!found) {
-            for (unsigned code = 0x0d; code <= 0x14; ++code) {
+            for (unsigned code = FirstAcquisitionTimebase; code <= LastAcquisitionTimebase; ++code) {
                 if (scope::Timebases::nearest(timePerDivision(uint8_t(code))) != request.timebaseNs) continue;
                 settings.timebase = uint8_t(code);
                 found = true;
@@ -815,17 +1053,17 @@ public:
         setHeld(false);
         return true;
     }
-    void stop() override { setHeld(true); }
+    void stop() override { endBode(); setHeld(true); }
     bool held() const override { return isHeld() || acquisitionSingleComplete(); }
     bool waiting() const override { return instrument == Instrument::Scope && !held() && acquisition == DataStatus::Busy; }
-    bool triggered() const override { return acquisitionFrame().metadata().triggered; }
+    bool triggered() const override { return scopeFrame().metadata().triggered; }
     uint32_t frameSequence() const override {
-        const auto frame = acquisitionFrame();
+        const auto frame = scopeFrame();
         return frame.valid() ? frame.metadata().sequence : 0;
     }
     const scope::FrameView *frame(bool refresh) override {
         if (frame_.valid() && !refresh) return &frame_;
-        const auto current = acquisitionFrame();
+        const auto current = scopeFrame();
         if (instrument != Instrument::Scope || !current.valid() || !current.pairs()) return nullptr;
         const auto count = current.metadata().samples;
         if (count > AcquisitionSamples) return nullptr;
@@ -847,17 +1085,23 @@ public:
     bool leased() const override { return frame_.valid(); }
 
     const dmm::Result &meter() const override {
-        meter_ = multimeter() ? (meterHolding ? meterHeld : meterLive) : dmm::Result{};
-        meter_.packetHold = multimeter() && meterHolding;
-        meter_.peerRelative = meterRelative.matches(meter_);
-        meter_.primary = meterRelative.apply(meter_);
-        if (!meterHolding && meterState != DataStatus::Ok) meter_.primary.status = meterState;
+        if (!multimeter()) { meter_ = {}; return meter_; }
+        meter_ = meterSession.displayed();
+        meter_.packetHold = meterSession.holding();
+        meter_.peerRelative = meterSession.relative().matches(meter_);
+        meter_.primary = meterSession.relative().apply(meter_);
+        if (!meter_.packetHold && meterState != DataStatus::Ok) meter_.primary.status = meterState;
         return meter_;
     }
     DataStatus meterStatus() const override { return meter().primary.status; }
     bool selectFunction(dmm::Function function) override {
         switch (function) {
         case dmm::Function::VoltageDc: return enterMeter(MeterFunction::VoltageDc);
+        case dmm::Function::VoltageAc: return enterMeter(MeterFunction::VoltageAc);
+        case dmm::Function::CurrentDc: return enterMeter(MeterFunction::CurrentDc);
+        case dmm::Function::CurrentAc: return enterMeter(MeterFunction::CurrentAc);
+        case dmm::Function::MilliampsDc: return enterMeter(MeterFunction::MilliampsDc);
+        case dmm::Function::MilliampsAc: return enterMeter(MeterFunction::MilliampsAc);
         case dmm::Function::Resistance: return enterMeter(MeterFunction::Resistance);
         case dmm::Function::Continuity: return enterMeter(MeterFunction::Continuity);
         case dmm::Function::Diode: return enterMeter(MeterFunction::Diode);
@@ -868,24 +1112,48 @@ public:
     }
     bool setAuto(bool) override { return false; }
     bool setRange(unsigned) override { return false; }
+    size_t meterPacket(const uint8_t *&data) const override {
+        static uint8_t report[12];
+        if (!multimeter() || !meterRawReport(report)) { data = nullptr; return 0; }
+        data = report;
+        return sizeof report;
+    }
     bool holdMeter(bool enabled) override {
         if (!multimeter() || (enabled && !meter().primary.valid())) return false;
-        if (enabled && !meterHolding) meterHeld = meterLive;
-        meterHolding = enabled;
-        return true;
+        meterSession.cancelHold();
+        return meterSession.hold(enabled);
     }
     bool relativeMeter(bool enabled) override {
-        if (!multimeter()) return false;
-        if (!enabled) { meterRelative.clear(); return true; }
-        return meter().primary.valid() && meterRelative.capture(meterHolding ? meterHeld : meterLive);
+        return multimeter() && meterSession.relative(enabled);
     }
     dmm::StatisticsView meterStatistics() const override {
         if (!multimeter()) return {};
-        const auto &shown = meterHolding ? meterHeld : meterLive;
-        return dmm::StatisticsView::of(meterStats, shown.primary.quantity, meterRelative.offset(shown));
+        const auto &shown = meterSession.displayed();
+        return dmm::StatisticsView::of(meterSession.statistics(), shown.primary.quantity, meterSession.relative().offset(shown));
     }
-    void resetMeterStatistics() override { meterStats.reset(); }
-    bool busy() const override { return false; }
+    scpi::MeterHold meterHold() const override {
+        const auto &cycle = meterSession.holdCycle();
+        return {cycle.settings(), cycle.phase(), cycle.captured() != nullptr, cycle.captures(), cycle.remainingMs(meterNowUs)};
+    }
+    bool meterHold(const dmm::HoldSettings &settings) override {
+        if (!multimeter() || !settings.valid()) return false;
+        meterSession.hold(false);
+        meterSession.configureHold(settings);
+        return true;
+    }
+    bool armMeterHold() override {
+        return multimeter() && !meterSession.userHeld() && meterSession.armHold(meterNowUs);
+    }
+    dmm::TemperatureSettings meterTemperature() const override { return meterSession.temperatureSettings(); }
+    bool meterTemperature(dmm::TemperatureSettings settings) override {
+        auto current = meterTemperature();
+        current.fahrenheit = settings.fahrenheit;
+        if (!multimeter() || !(current == settings)) return false;
+        meterSession.configureTemperature(settings, meterNowUs);
+        return true;
+    }
+    void resetMeterStatistics() override { meterSession.resetStatistics(); }
+    bool busy() const override { return bodeActive() || (multimeter() && meterState == DataStatus::Busy); }
     DataStatus operationStatus() const override {
         return multimeter() ? meterStatus() : instrument == Instrument::Generator ? generatorStatus : acquisition;
     }
@@ -895,6 +1163,10 @@ public:
         state.status = instrument == Instrument::Generator ? generatorStatus : DataStatus::NoData;
         state.enabled = instrument == Instrument::Generator && generatorStatus == DataStatus::Ok;
         state.timerHz = CoreClockHz;
+        if (state.enabled) {
+            state.applied.actualHz = {actualGeneratorHz.numerator, actualGeneratorHz.denominator};
+            state.applied.count = generatorPreset.arbitrary() ? arbitrary.points() : WavePoints;
+        }
         state.arbitraryPoints = arbitrary.points();
         state.arbitrarySource = arbitrary.source();
         state.arbitraryRevision = arbitrary.revision();
@@ -906,6 +1178,7 @@ public:
     }
     bool output(bool enabled) override {
         if (enabled) return generatorRequest(generatorPreset, true);
+        endBode();
         if (instrument == Instrument::Generator) { stopGenerator(); generatorStatus = DataStatus::NoData; }
         return true;
     }
@@ -1064,7 +1337,7 @@ public:
     scpi::SpectrumReading spectrumReading() const override {
         const auto &data = spectrum.result;
         if (!fft || !data.valid) return {};
-        const auto metadata = acquisitionFrame().metadata();
+        const auto metadata = scopeFrame().metadata();
         scpi::SpectrumReading reading;
         reading.amplitudes = spectrum.amplitude;
         reading.revision = metadata.sequence;
@@ -1078,11 +1351,52 @@ public:
         if (metadata.channels[channel].calibrated) reading.voltsPerCode = metadata.channels[channel].voltsPerCode;
         return reading;
     }
+    scpi::BodeReading bodeReading() const override {
+        const auto bode = bodeSnapshot();
+        using State = scope::BodeSweep::State;
+        const char *state = "IDLE";
+        if (bode.running()) state = "RUN";
+        else if (bode.state == State::Done) state = "DONE";
+        else if (bode.state == State::Cancelled) state = "CANCELLED";
+        else if (bode.state == State::Failed) state = "FAILED";
+        return {bode.points, state, bode.count, bode.measured, bodeRevision};
+    }
     scpi::InstrumentFeatures instrumentFeatures() const override { return {"FNIRSI 2C53T", board::Current::Features}; }
     const char *serial() const override { return "0"; }
     const char *version() const override { return "FNIRSI-DEV"; }
 
     bool extension(const scpi::Command &command, char *out, size_t size, int16_t &error) override {
+        if (scpi::Header::matches(command.header, "BODE:ACTion")) {
+            if (command.query) error = -109;
+            else if (scpi::Header::word(command.argument, "STARt")) {
+                if (!beginBode(bodeSettings)) error = -221;
+            } else if (scpi::Header::word(command.argument, "CANCel")) endBode();
+            else error = -224;
+            return true;
+        }
+        if (scpi::Header::matches(command.header, "BODE:CONFigure")) {
+            if (command.query) {
+                char first[24], last[24];
+                if (Decimal::number(bodeSettings.startMillihertz / 1000., first, sizeof first) &&
+                    Decimal::number(bodeSettings.stopMillihertz / 1000., last, sizeof last))
+                    std::snprintf(out, size, "%s,%s", first, last);
+                else error = -200;
+            } else {
+                char *end;
+                const double first = std::strtod(command.argument, &end);
+                if (end == command.argument || *end != ',') { error = -222; return true; }
+                const char *second = end + 1;
+                const double last = std::strtod(second, &end);
+                if (end == second || *end || !(first >= BodeMinimumMillihertz / 1000. &&
+                    last > first && last <= BodeMaximumMillihertz / 1000.)) error = -222;
+                else if (bodeActive()) error = -221;
+                else {
+                    bodeSettings.startMillihertz = uint64_t(std::llround(first * 1000));
+                    bodeSettings.stopMillihertz = uint64_t(std::llround(last * 1000));
+                }
+            }
+            return true;
+        }
         unsigned input = 0;
         const bool range = scpi::Header::matches(command.header, "CHANnel#:RANGe", &input);
         const bool scale = range || scpi::Header::matches(command.header, "CHANnel#:SCALe", &input);
@@ -1132,11 +1446,12 @@ public:
         if (scpi::Header::matches(command.header, "SYSTem:CAPabilities")) {
             if (!command.query) error = -109;
             else std::snprintf(out, size, "MODEL=FNIRSI 2C53T,FW=%s,CHAN=2,REC=%u,GEN=DAC,DMM=20000,"
-                "INTL=NONE,PAR=0,UPL=0,INST=0,DATA=WAVE;ENV;VIEW;MEAS;SPEC;DEC,CAL=USER",
+                "INTL=NONE,PAR=0,UPL=0,INST=0,DATA=WAVE;ENV;VIEW;MEAS;SPEC;DEC;BODE,CAL=USER",
                 version(), unsigned(AcquisitionSamples * 2));
             return true;
         }
         if (!extensionHeader(command)) return false;
+        if (!command.query && bodeActive()) { error = -221; return true; }
         ExtensionReply io;
         io.calibrationRead = calibrationRead_;
         dispatch(io, command);
@@ -1332,8 +1647,8 @@ void serviceRecord(uint32_t now) {
         const auto result = serviceAcquisition(now);
         if (result != DataStatus::Busy || !acquisitionFrame().valid()) acquisition = result;
     }
-    const auto frame = acquisitionFrame();
-    if (autoSave && frame.valid() && frame.metadata().sequence != logSequence) {
+    const auto frame = scopeFrame();
+    if (autoSave && !recalledFrame.valid() && frame.valid() && frame.metadata().sequence != logSequence) {
         logSequence = frame.metadata().sequence;
         if (saveFrame(frame, nextRecord)) {
             ++logged;
@@ -1389,6 +1704,8 @@ int main() {
     decode.useRawThresholds(true);
     for (;;) {
         const auto now = milliseconds();
+        meterNowUs += uint64_t(now - previousTick) * 1000;
+        previousTick = now;
         feedWatchdog();
         const auto key = serviceUi(now);
         if (!remotePanel || key == UiAction::PowerOff) action(key);
@@ -1398,11 +1715,17 @@ int main() {
         usbScpi.poll(now);
         tmcScpi.poll(now);
         radioScpi.poll(now);
-        if (instrument == Instrument::Scope) serviceRecord(now);
+        if (bodeActive()) {
+            serviceBode(now);
+            if (!bodeActive()) {
+                storage = bodeSnapshot().state == openosc::scope::BodeSweep::State::Done ? "Bode sweep complete" : "Bode sweep failed";
+                resetRecord();
+            }
+        } else if (instrument == Instrument::Scope) serviceRecord(now);
         else if (instrument == Instrument::Meter) updateMeter(now);
         else generatorStatus = serviceGenerator();
         UiStatus status{};
-        status.acquisition = acquisition;
+        status.acquisition = recalledFrame.valid() && instrument == Instrument::Scope ? openosc::DataStatus::Ok : acquisition;
         status.held = instrument == Instrument::Scope && (held || acquisitionSingleComplete());
         status.fft = fft;
         status.selectedChannel = channel;
@@ -1411,22 +1734,35 @@ int main() {
         status.decoder = decode.settings().enabled ? Protocols[unsigned(decode.settings().protocol)] : nullptr;
         status.storage = storage;
         status.wireless = !companionEnabled() ? "SPI pins unset" : !connected ? "ESP32 unavailable" : wireless;
-        char generatorText[64];
-        if (instrument == Instrument::Meter) {
-            status.instrument = MeterNames[meterModeIndex(meterFunction)];
-            status.reading = meterReading();
-            const auto &shown = usbScpi.backend.meter();
-            if ((shown.packetHold || shown.peerRelative) && shown.primary.valid()) {
-                char value[22];
-                openosc::NumericValue scale;
-                if (openosc::UnitParser::parse("1", shown.unit, scale) &&
-                    openosc::Decimal::fixed(shown.primary.si / scale.si, shown.decimals, value, sizeof value)) {
-                    std::snprintf(generatorText, sizeof generatorText, "%s %s%s%s", value, shown.unit,
-                        shown.packetHold ? " HOLD" : "", shown.peerRelative ? " REL" : "");
-                    status.reading = generatorText;
-                }
+        if (instrument == Instrument::Scope && bodeVisible) {
+            const auto bode = usbScpi.backend.bodeReading();
+            if (std::strcmp(bode.state, "IDLE")) {
+                status.bodePoints = bode.results;
+                status.bodeMeasured = bode.measured;
+                status.bodeStatus = bode.state;
             }
+        }
+        char generatorText[64];
+        char holdText[16];
+        openosc::dmm::Result meterShown;
+        openosc::generator::Snapshot generatorShown;
+        if (instrument == Instrument::Meter) {
+            status.instrument = MeterNames[unsigned(meterFunction)];
+            status.reading = meterReading();
+            meterShown = meterSession.displayed();
+            meterShown.packetHold = meterSession.holding();
+            if (!meterShown.packetHold && meterState != openosc::DataStatus::Ok) meterShown.primary.status = meterState;
+            meterSession.holdCycle().indicator(meterNowUs, holdText, sizeof holdText);
+            status.meter = &meterShown;
+            status.meterHeld = meterShown.packetHold;
+            status.meterStatistics = &meterSession.statistics();
+            status.meterRelative = &meterSession.relative();
+            status.meterHistory = &meterSession.history();
+            status.meterHoldMode = *holdText ? holdText : openosc::dmm::HoldSettings::key(meterSession.holdCycle().settings().mode);
+            status.meterTrendTimeUs = meterSession.trendTime(meterNowUs);
         } else if (instrument == Instrument::Generator) {
+            generatorShown = usbScpi.backend.generator();
+            status.generator = &generatorShown;
             status.instrument = "Signal generator";
             if (generatorStatus == openosc::DataStatus::Ok) {
                 std::snprintf(generatorText, sizeof generatorText, "%lu Hz | DAC",
