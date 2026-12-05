@@ -16,6 +16,7 @@ struct MeterDisplay {
 
 // Only report formats and front-end states supported by the reference captures
 // are accepted. Selection returns false without touching hardware otherwise.
+bool meterFunctionSupported(MeterFunction function);
 bool startMeter(MeterFunction function);
 void stopMeter();
 DataStatus serviceMeter(uint32_t now);

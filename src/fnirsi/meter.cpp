@@ -177,6 +177,10 @@ DataStatus fail(DataStatus status, const char* message) {
 
 } // namespace
 
+bool meterFunctionSupported(MeterFunction function) {
+    return planFor(function).selector != 0;
+}
+
 bool startMeter(MeterFunction function) {
     const ModePlan plan = planFor(function);
     if (!plan.selector) return false;
