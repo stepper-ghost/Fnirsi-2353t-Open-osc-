@@ -12,7 +12,9 @@ namespace {
 constexpr unsigned DrawRows = 10;
 constexpr int32_t ChartWidth = 270;
 constexpr int32_t ChartHeight = 125;
-constexpr unsigned MaximumChartPoints = 2048;
+// Keep the LVGL chart below its crowded-mode threshold. In crowded mode LVGL
+// allocates larger shared and per-series line descriptors on each partial flush.
+constexpr unsigned PlotBuckets = 240;
 constexpr uint32_t DebounceMs = 25;
 constexpr uint32_t PowerHoldMs = 1500;
 constexpr uint32_t ScanMs = 2;
@@ -40,7 +42,7 @@ constexpr unsigned MenuSize = sizeof(MenuItems) / sizeof(MenuItems[0]);
 alignas(32) uint16_t drawBuffer[DisplayWidth * DrawRows];
 lv_obj_t* scopePlot;
 lv_obj_t* spectrumPlot;
-lv_chart_series_t* scopeSeries[2];
+lv_chart_series_t* scopeSeries[2][2];
 lv_chart_series_t* spectrumSeries;
 lv_obj_t* statusLine;
 lv_obj_t* unitLine;
@@ -202,8 +204,11 @@ bool initializeUi() {
     axisLower = label(screen, 4, 151, 35, "-128", Muted);
     scopePlot = chart(screen);
     lv_chart_set_axis_range(scopePlot, LV_CHART_AXIS_PRIMARY_Y, -128, 127);
-    scopeSeries[0] = lv_chart_add_series(scopePlot, lv_color_hex(Yellow), LV_CHART_AXIS_PRIMARY_Y);
-    scopeSeries[1] = lv_chart_add_series(scopePlot, lv_color_hex(Blue), LV_CHART_AXIS_PRIMARY_Y);
+    for (unsigned channel = 0; channel < 2; ++channel) {
+        const auto color = lv_color_hex(channel == 0 ? Yellow : Blue);
+        for (auto& series : scopeSeries[channel])
+            series = lv_chart_add_series(scopePlot, color, LV_CHART_AXIS_PRIMARY_Y);
+    }
     spectrumPlot = chart(screen);
     spectrumSeries = lv_chart_add_series(spectrumPlot, lv_color_hex(Accent), LV_CHART_AXIS_PRIMARY_Y);
     visible(spectrumPlot, false);
@@ -270,18 +275,29 @@ UiAction serviceUi(uint32_t now) {
 void showFrame(const scope::FrameView& frame) {
     if (!scopePlot || !frame.valid()) return;
     const auto& meta = frame.metadata();
-    const unsigned count = std::min<unsigned>(meta.samples, MaximumChartPoints);
-    // Chart's crowded-line mode draws the minimum and maximum per pixel column.
+    const unsigned count = std::min<unsigned>(meta.samples, PlotBuckets);
     lv_chart_set_point_count(scopePlot, count);
     for (unsigned i = 0; i < 2; ++i) {
         const auto channel = static_cast<scope::Channel>(i);
-        lv_chart_hide_series(scopePlot, scopeSeries[i], !meta.channels[i].enabled);
+        lv_chart_hide_series(scopePlot, scopeSeries[i][0], !meta.channels[i].enabled);
+        lv_chart_hide_series(scopePlot, scopeSeries[i][1], !meta.channels[i].enabled || count == meta.samples);
         if (!meta.channels[i].enabled) continue;
-        auto* values = lv_chart_get_series_y_array(scopePlot, scopeSeries[i]);
+        auto* lower = lv_chart_get_series_y_array(scopePlot, scopeSeries[i][0]);
+        auto* upper = lv_chart_get_series_y_array(scopePlot, scopeSeries[i][1]);
         auto cursor = frame.cursor(channel);
-        unsigned index = 0;
-        cursor.run(count, [&](int16_t code) { values[index++] = code; });
-        while (index < count) values[index++] = LV_CHART_POINT_NONE;
+        uint32_t first = 0;
+        for (unsigned bucket = 0; bucket < count; ++bucket) {
+            const uint32_t end = (bucket + 1U) * meta.samples / count;
+            int16_t minimum = INT16_MAX;
+            int16_t maximum = INT16_MIN;
+            const uint32_t read = cursor.run(end - first, [&](int16_t code) {
+                minimum = std::min(minimum, code);
+                maximum = std::max(maximum, code);
+            });
+            lower[bucket] = read ? minimum : LV_CHART_POINT_NONE;
+            upper[bucket] = read ? maximum : LV_CHART_POINT_NONE;
+            first = end;
+        }
     }
     lv_chart_refresh(scopePlot);
 
@@ -316,9 +332,16 @@ void showSpectrum(const scope::SpectrumStorage& spectrum) {
     spectrumLimit = maxCodes;
     lv_chart_set_axis_range(spectrumPlot, LV_CHART_AXIS_PRIMARY_Y, 0, maxCodes * 1000);
     const unsigned bins = std::min<unsigned>(result.bins, scope::SpectrumStorage::Capacity / 2 + 1);
-    lv_chart_set_point_count(spectrumPlot, bins);
+    const unsigned count = std::min(bins, PlotBuckets);
+    lv_chart_set_point_count(spectrumPlot, count);
     auto* values = lv_chart_get_series_y_array(spectrumPlot, spectrumSeries);
-    for (unsigned i = 0; i < bins; ++i) values[i] = toMilliCodes(spectrum.amplitude[i]);
+    unsigned first = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned end = (i + 1U) * bins / count;
+        int32_t maximum = 0;
+        while (first < end) maximum = std::max(maximum, toMilliCodes(spectrum.amplitude[first++]));
+        values[i] = maximum;
+    }
     lv_chart_refresh(spectrumPlot);
     char text[64];
     if (result.binHz > 0) {
@@ -341,7 +364,8 @@ void showSpectrum(const scope::SpectrumStorage& spectrum) {
 
 void clearUiRecord() {
     if (!scopePlot) return;
-    for (auto* series : scopeSeries) lv_chart_set_all_values(scopePlot, series, LV_CHART_POINT_NONE);
+    for (const auto& channel : scopeSeries)
+        for (auto* series : channel) lv_chart_set_all_values(scopePlot, series, LV_CHART_POINT_NONE);
     lv_chart_set_all_values(spectrumPlot, spectrumSeries, LV_CHART_POINT_NONE);
     labelText(frameLine, "");
     labelText(spectrumLine, "FFT waiting for a valid capture");
