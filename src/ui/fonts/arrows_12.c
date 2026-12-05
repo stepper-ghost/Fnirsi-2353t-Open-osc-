@@ -55,7 +55,9 @@ const lv_font_t openosc_arrows_12 = {
     .underline_position = -1,
     .underline_thickness = 1,
     .dsc = &font_dsc,
+#if !defined(OPENOSC_FNIRSI_2C53T)
     .fallback = &openosc_cjk_12,
+#endif
     .user_data = NULL,
 };
 

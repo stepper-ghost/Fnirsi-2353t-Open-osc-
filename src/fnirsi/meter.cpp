@@ -63,6 +63,8 @@ enum class Phase : uint8_t { Off, Wake, Configure, WaitEcho, Probe, Receive };
 Phase phase;
 MeterFunction selected;
 MeterDisplay reading{};
+uint32_t readingSequence;
+uint32_t readingTimeMs;
 uint32_t dueAt;
 uint32_t wakeDeadline;
 uint32_t nextPollAt;
@@ -163,6 +165,8 @@ void consume(uint8_t byte, uint32_t now) {
         return;
     }
     reading = decodeMeterReport(selected, report);
+    ++readingSequence;
+    readingTimeMs = now;
 }
 
 DataStatus fail(DataStatus status, const char* message) {
@@ -323,6 +327,9 @@ DataStatus serviceMeter(uint32_t now) {
 const char* meterReading() {
     return reading.text;
 }
+
+uint32_t meterReadingSequence() { return readingSequence; }
+uint32_t meterReadingTimeMs() { return readingTimeMs; }
 
 } // namespace openosc::fnirsi
 

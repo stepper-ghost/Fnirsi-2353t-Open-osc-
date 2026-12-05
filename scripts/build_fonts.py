@@ -164,6 +164,11 @@ def generate(m, everything):
         run([*conv, "--size", instance["size"], *options, *font, "-r", settings["default_range"], "--symbols", symbols(chars),
              "--lv-font-name", f"openosc_{face}", "--lv-fallback", f"openosc_{localized['fallback'][face]}", "-o", out.relative_to(ROOT)])
         pin(out, *metrics(reference))
+        if face in {"ui_11c", "ui_14", "ui_24"}:
+            fallback = f"    .fallback = &openosc_{localized['fallback'][face]},"
+            source_text = out.read_text(encoding="utf-8")
+            out.write_text(source_text.replace(
+                fallback, f"#if !defined(OPENOSC_FNIRSI_2C53T)\n{fallback}\n#endif"), encoding="utf-8")
         print(f"{face}: ASCII + {len(chars)} glyphs, fallback {localized['fallback'][face]}, line {metrics(out)}")
     if everything: # The other faces exactly as the manifest defines them (digits and their symbols).
         for source in m["fonts"]:

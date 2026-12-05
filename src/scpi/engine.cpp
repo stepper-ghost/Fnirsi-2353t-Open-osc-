@@ -251,6 +251,13 @@ void Engine::dispatch(const Command &c) {
     usbtrace::mark(usbtrace::Tag::Command, head);
     if (c.error) { error(c.error, c.query); return; }
     if (c.block) { if (!uploadCommand(c)) arbitraryCommand(c); return; } // Only MMEM:UPL:DATA and SOUR:ARB:DATA take a block (blockBegin).
+    char extensionReply[ReplyBytes]{};
+    int16_t extensionError = 0;
+    if (backend_.extension(c, extensionReply, sizeof extensionReply, extensionError)) {
+        if (extensionError) error(extensionError, c.query && !extensionReply[0]);
+        if (extensionReply[0]) reply("%s", extensionReply);
+        return;
+    }
     if (settingsCommand(c)) return; // The path is an argument to both the query and the write.
     const bool queryArgument = Header::matches(c.header, "WAVeform:MEASure") || Header::matches(c.header, "WAVeform:ENVelope") ||
                                Header::matches(c.header, "WAVeform:VIEW") ||

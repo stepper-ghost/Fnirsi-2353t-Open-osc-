@@ -29,6 +29,9 @@ jobs:
             tests/test_fnirsi_local_files.cpp src/fnirsi/local_files.cpp src/acquisition/frame.cpp \
             /tmp/fnirsi-fatfs.o -o /tmp/fnirsi-local-files
           /tmp/fnirsi-local-files
+          c++ -std=c++17 -Wall -Wextra -Werror -Iinclude -Iconfig/fnirsi/usb -Ivendor/tinyusb/src \
+            tests/test_fnirsi_usbtmc.cpp src/fnirsi/usb_tmc.cpp -o /tmp/fnirsi-usbtmc
+          /tmp/fnirsi-usbtmc
           for test in spi_protocol fnirsi_meter fnirsi_measurement; do
             case "$test" in
               spi_protocol) src="" ;;

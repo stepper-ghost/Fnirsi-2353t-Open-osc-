@@ -21,6 +21,8 @@ bool startMeter(MeterFunction function);
 void stopMeter();
 DataStatus serviceMeter(uint32_t now);
 const char* meterReading();
+uint32_t meterReadingSequence();
+uint32_t meterReadingTimeMs();
 MeterDisplay decodeMeterReport(MeterFunction function, const uint8_t (&frame)[12]);
 
 } // namespace openosc::fnirsi

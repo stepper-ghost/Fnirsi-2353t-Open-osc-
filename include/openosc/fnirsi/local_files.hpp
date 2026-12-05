@@ -11,6 +11,7 @@ struct Entry {
 
 enum class Status { Ok, Unavailable, Invalid, Full, End, IoError };
 Status entry(unsigned index, Entry &out);
+Status visit(bool (*visitor)(const Entry &, void *), void *context);
 Status read(const char *name, uint32_t offset, uint8_t *bytes, size_t capacity, size_t &count);
 Status remove(const char *name);
 Status save(const scope::FrameView &frame, Entry &out);

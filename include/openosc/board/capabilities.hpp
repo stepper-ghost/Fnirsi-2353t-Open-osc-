@@ -6,7 +6,7 @@ namespace openosc::board {
 enum class GeneratorDriver : uint8_t { Dac, SerialModule };
 // The display class of the board's DMM controller (DTM0660): its manual's count figure, which sets the
 // range full scales (measurement/dmm/ranges.cpp) and the bar/dial scale (measurement/dmm/scale.hpp).
-enum class DmmCounts : uint8_t { Counts25000, Counts66000 };
+enum class DmmCounts : uint8_t { Counts25000, Counts66000, Counts20000 };
 // What this build can actually drive. Installed hardware is not enough: a feature
 // stays off until its driver exists and its contract is known.
 struct Capabilities {

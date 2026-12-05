@@ -1,6 +1,6 @@
 #include "openosc/dsp/sample_moments.hpp"
 #include <cstring>
-#if defined(__ARM_FEATURE_DSP)
+#if defined(__ARM_FEATURE_DSP) && !defined(OPENOSC_FNIRSI_2C53T)
 #include "stm32h7xx.h" // CMSIS-Core: the Cortex-M7 SIMD intrinsics.
 #define OPENOSC_DSP_SIMD 1
 #elif defined(OPENOSC_DSP_SIMD_EMULATION)

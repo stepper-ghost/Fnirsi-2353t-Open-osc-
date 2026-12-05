@@ -59,8 +59,8 @@ bool writeAll(FIL &file, const uint8_t *bytes, UINT count) {
 }
 }
 
-Status entry(unsigned index, Entry &out) {
-    out = {};
+Status visit(bool (*visitor)(const Entry &, void *), void *context) {
+    if (!visitor) return Status::Invalid;
     if (const auto status = mount(); status != Status::Ok) return status;
     DIR directory;
     auto result = f_opendir(&directory, Directory);
@@ -70,13 +70,27 @@ Status entry(unsigned index, Entry &out) {
         result = f_readdir(&directory, &info);
         if (result != FR_OK || !info.fname[0]) break;
         if ((info.fattrib & AM_DIR) || !captureName(info.fname)) continue;
-        if (index-- != 0) continue;
-        std::memcpy(out.name, info.fname, sizeof out.name);
-        out.bytes = info.fsize;
-        break;
+        Entry entry;
+        std::memcpy(entry.name, info.fname, sizeof entry.name);
+        entry.bytes = info.fsize;
+        if (!visitor(entry, context)) break;
     }
     const auto closed = f_closedir(&directory);
     if (result != FR_OK || closed != FR_OK) return Status::IoError;
+    return Status::Ok;
+}
+
+Status entry(unsigned index, Entry &out) {
+    out = {};
+    struct Selection { unsigned index; Entry &out; };
+    Selection selection{index, out};
+    const auto status = visit([](const Entry &file, void *context) {
+        auto &selection = *static_cast<Selection *>(context);
+        if (selection.index-- != 0) return true;
+        selection.out = file;
+        return false;
+    }, &selection);
+    if (status != Status::Ok) return status;
     return out.name[0] ? Status::Ok : Status::End;
 }
 

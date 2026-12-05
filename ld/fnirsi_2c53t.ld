@@ -48,6 +48,7 @@ SECTIONS {
         . = ALIGN(8);
         _sbss = .;
         *(.bss .bss.* COMMON)
+        *(.scpi_measure)
         . = ALIGN(8);
         _ebss = .;
     } > RAM

@@ -15,6 +15,7 @@
 
 namespace openosc::scope { struct BodePoint; }
 namespace openosc::scpi {
+struct Command;
 struct SpectrumReading {
     const float *amplitudes = nullptr;
     uint32_t revision = 0;
@@ -284,6 +285,9 @@ public:
     virtual SpectrumReading spectrumReading() const { return {}; }
     virtual BodeReading bodeReading() const { return {}; }
     virtual InstrumentFeatures instrumentFeatures() const { return {}; }
+    // Board-specific commands may share the same session, errors and framing as the standard engine.
+    // The reply is an optional unframed, null-terminated line.
+    virtual bool extension(const Command &, char *, size_t, int16_t &) { return false; }
     virtual const char *serial() const = 0;
     virtual const char *version() const = 0;
 };

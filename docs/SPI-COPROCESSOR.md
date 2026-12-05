@@ -17,7 +17,7 @@ On an electrically verified assembly, pass the CS and READY port/pin pairs as `O
 
 FSP1 uses fixed 1048-byte SPI mode 0 packets, explicit little-endian fields, CRC32 and a sequence. Each request and response takes a separate slot. READY goes high when a slot is queued, drops after it clocks out and stays low long enough for the master to observe it. A zero slot resynchronizes an interrupted two-slot exchange. The master verifies the response sequence, operation and address and avoids automatic write retries after a timeout.
 
-`INFO` returns the allocated PSRAM size. `READ` and `WRITE` access byte ranges of up to 1024 bytes. Operation 4 carries one existing OpenOSC Companion frame for radio control and SCPI streaming. The ESP uses a dedicated network stack and relays the bytes to the OpenOSC guest. The AT32 also provides a separate USB CDC SCPI session.
+`INFO` returns the allocated PSRAM size. `READ` and `WRITE` access byte ranges of up to 1024 bytes. Operation 4 carries one existing OpenOSC Companion frame for radio control and SCPI streaming. The ESP uses a dedicated network stack and relays the bytes to the OpenOSC guest. The AT32 runs independent OpenOSC SCPI sessions for radio, USB CDC and USBTMC.
 
 The [ESP32-S3 firmware guide](../src/esp32s3/README.md) lists the build profiles and radio interface. [Waveshare SKU 33879](https://www.waveshare.com/esp32-s3-zero.htm?sku=33879) · [Seeed pin map](https://wiki.seeedstudio.com/xiao_esp32s3_getting_started/#hardware-overview)
 
