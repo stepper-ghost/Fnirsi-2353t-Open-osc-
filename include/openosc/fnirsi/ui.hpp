@@ -11,6 +11,7 @@ struct Result;
 }
 namespace openosc::generator { struct Snapshot; }
 namespace openosc::scope { struct BodePoint; }
+namespace openosc::decoding { class ResultSet; class ResultSets; struct Settings; }
 
 namespace openosc::fnirsi {
 
@@ -32,6 +33,9 @@ struct UiStatus {
     bool held = false;
     bool fft = false;
     const char* decoder = nullptr;
+    const decoding::ResultSet* decodeResults = nullptr;
+    const decoding::ResultSets* decodeSets = nullptr;
+    const decoding::Settings* decodeSettings = nullptr;
     const char* storage = nullptr;
     const char* wireless = nullptr;
     const char* detail = nullptr;

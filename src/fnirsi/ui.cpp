@@ -3,6 +3,7 @@
 #include "openosc/fnirsi/board.hpp"
 #include "openosc/fnirsi/measurement.hpp"
 #include "openosc/fnirsi/scope_tools.hpp"
+#include "openosc/ui/components/decode_table.hpp"
 #include "openosc/ui/components/generator_preview.hpp"
 #include "openosc/ui/components/menu_row.hpp"
 #include "openosc/ui/components/meter_reading.hpp"
@@ -21,7 +22,7 @@
 namespace openosc::fnirsi {
 namespace {
 
-constexpr unsigned DrawRows = 10;
+constexpr unsigned DrawRows = 6;
 constexpr int32_t ChartY = 36;
 constexpr int32_t ChartHeight = 133;
 static_assert(plot::PlotFrame::plotHeight(ChartHeight) <= int(plot::MaximumHeight));
@@ -42,6 +43,7 @@ constexpr MenuEntry MenuItems[] = {
     {"Scope inputs", UiAction::None},
     {"FFT", UiAction::ToggleFft},
     {"Protocol decoder", UiAction::NextDecoder},
+    {"Decoder results", UiAction::None},
     {"Capture measurements", UiAction::RefreshScope},
     {"Store capture", UiAction::SaveCapture},
     {"Recall last", UiAction::RecallCapture},
@@ -62,6 +64,8 @@ constexpr MenuEntry InputItems[] = {
 };
 constexpr unsigned InputSize = sizeof(InputItems) / sizeof(InputItems[0]);
 constexpr unsigned VisibleRows = 8;
+constexpr ui::DecoderTableRows DecodeRows{true, 11};
+static_assert(ChartY + DecodeRows.height() <= 208);
 
 alignas(32) uint16_t drawBuffer[DisplayWidth * DrawRows];
 lv_obj_t* scopePlot;
@@ -74,6 +78,9 @@ lv_obj_t* statusLine;
 lv_obj_t* unitLine;
 lv_obj_t* frameLine;
 lv_obj_t* decodeLine;
+ui::DecodeTable decodeTable;
+bool decodeViewer, decodeDetail, decodeMoreDetail;
+unsigned decodeSelected, decodeCount, decodeDetailLine;
 lv_obj_t* measurementsLine[2];
 lv_obj_t* storageLine;
 lv_obj_t* radioLine;
@@ -343,6 +350,59 @@ void showBodePoint(const UiStatus& status) {
     labelText(bodeLine, text);
 }
 
+void showDecodeTable(const UiStatus& status) {
+    if (!decodeTable.object()) {
+        decodeTable.create(lv_obj_get_parent(scopePlot));
+        Theme theme;
+        theme.background = Background;
+        theme.foreground = Text;
+        theme.muted = Muted;
+        decodeTable.colors(theme);
+    }
+    if (!decodeTable.visible()) decodeTable.place(ChartY, DecodeRows);
+    const auto* set = status.decodeResults;
+    const auto* settings = status.decodeSettings;
+    decodeCount = set ? set->count() : 0;
+    decodeSelected = decodeCount ? std::min(decodeSelected, decodeCount - 1) : 0;
+    decodeDetail = decodeDetail && decodeCount && settings;
+    decoding::TableText::Line line{};
+    if (decodeDetail) {
+        while (decodeDetailLine && !decoding::TableText::detail(*set, decodeSelected, *settings, decodeDetailLine, line))
+            --decodeDetailLine;
+        decodeMoreDetail = decoding::TableText::detail(*set, decodeSelected, *settings,
+                                                      decodeDetailLine + DecodeRows.events, line);
+    }
+    decoding::TableText::Line info{};
+    if (settings) decoding::TableText::info(*settings, set, nullptr, {}, info);
+    decodeTable.show({set, status.decodeSets, status.decodeSets ? status.decodeSets->revision() : 0,
+                      decodeSelected, i18n::tr(decoding::TableText::empty(set, false)), settings,
+                      decodeDetail, decodeDetailLine}, info);
+}
+
+UiAction decodeAction(uint16_t pressed) {
+    if (isPressed(pressed, Button::Menu)) {
+        if (decodeDetail) decodeDetail = false;
+        else decodeViewer = false;
+    }
+    if (isPressed(pressed, Button::RunStop)) return UiAction::ToggleHold;
+    if (!decodeCount) return UiAction::None;
+    if (isPressed(pressed, Button::Select)) {
+        decodeDetail = !decodeDetail;
+        decodeDetailLine = 0;
+        return UiAction::None;
+    }
+    const int delta = int(isPressed(pressed, Button::Down)) - int(isPressed(pressed, Button::Up));
+    const int pages = int(isPressed(pressed, Button::Right)) - int(isPressed(pressed, Button::Left));
+    const int move = delta + pages * int(DecodeRows.events);
+    if (decodeDetail) {
+        if (move < 0 || decodeMoreDetail)
+            decodeDetailLine = unsigned(std::max(0, int(decodeDetailLine) + move));
+    } else {
+        decodeSelected = unsigned(std::clamp(int(decodeSelected) + move, 0, int(decodeCount) - 1));
+    }
+    return UiAction::None;
+}
+
 const char* captureStatus(DataStatus status) {
     switch (status) {
     case DataStatus::Ok: return "Acquiring";
@@ -509,6 +569,11 @@ UiAction menuAction(uint16_t pressed) {
         }
         visible(menu, false);
         const auto action = MenuItems[menuIndex].action;
+        if (action == UiAction::None && controlInScope) {
+            decodeViewer = true;
+            decodeSelected = decodeDetailLine = 0;
+            decodeDetail = false;
+        }
         if (action == UiAction::RefreshScope) showMeasurements = !showMeasurements;
         return action;
     }
@@ -741,7 +806,8 @@ UiAction serviceUi(uint32_t now) {
         powerDown = true;
     }
     if (!isPressed(stableButtons, Button::Power)) powerDown = false;
-    return isVisible(menu) ? menuAction(pressed) : scopeAction(pressed);
+    if (isVisible(menu)) return menuAction(pressed);
+    return decodeViewer ? decodeAction(pressed) : scopeAction(pressed);
 }
 
 void showFrame(const scope::FrameView& frame, bool fft, unsigned channel, bool held) {
@@ -845,11 +911,14 @@ void showUiStatus(const UiStatus& status) {
     else labelText(statusLine, status.held ? "HOLD" : captureStatus(status.acquisition));
     const bool scope = status.instrument == nullptr && !meter && !generatorControls;
     const bool bode = scope && status.bodeStatus;
+    if (!scope || bode) decodeViewer = false;
+    if (decodeViewer) showDecodeTable(status);
+    else decodeTable.hide();
     visible(bodeLine, bode);
     if (bode) showBodePoint(status);
     controlInScope = scope;
     fftVisible = status.fft;
-    const bool showTrace = scope && (!status.fft || spectrumOverlay);
+    const bool showTrace = scope && !decodeViewer && (!status.fft || spectrumOverlay);
     const bool showReadouts = showTrace && showMeasurements && !bode;
     const unsigned active = status.selectedChannel < 2 ? status.selectedChannel : 0;
     if (menuPage == MenuPage::Input && isVisible(menu)) {
@@ -863,9 +932,9 @@ void showUiStatus(const UiStatus& status) {
         }
     }
     activeChannel = active;
-    visible(scopePlot, scope);
-    visible(frameLine, scope && !showReadouts && !bode);
-    visible(decodeLine, scope && !showReadouts);
+    visible(scopePlot, scope && !decodeViewer);
+    visible(frameLine, scope && !showReadouts && !bode && !decodeViewer);
+    visible(decodeLine, scope && !showReadouts && !decodeViewer);
     for (auto* line : measurementsLine) visible(line, showReadouts);
     if (showReadouts) updateMeasurements(active);
     visible(instrumentLine, !scope && !meter && !generatorControls);
@@ -885,6 +954,8 @@ void showUiStatus(const UiStatus& status) {
         status.generator->requested.arbitrary() ? "Repetition rate" : "Frequency");
     else if (!scope) std::snprintf(unit, sizeof(unit), "%s", status.instrument ? status.instrument : "Multimeter");
     else if (bode) std::snprintf(unit, sizeof(unit), "Bode sweep  |  %s", status.bodeStatus);
+    else if (decodeViewer) std::snprintf(unit, sizeof(unit), "Decoder %s%s%s", decodeDetail ? "event" : "results",
+                                       status.decoder ? "  |  " : "", status.decoder ? status.decoder : "");
     else if (control == Control::View) std::snprintf(unit, sizeof(unit), "View  |  Left/Right pan  |  Up/Down zoom");
     else if (control == Control::Cursor)
         std::snprintf(unit, sizeof(unit), "Cursor %c  |  SELECT changes cursor  |  Arrows move", secondCursor ? 'B' : 'A');
@@ -899,7 +970,8 @@ void showUiStatus(const UiStatus& status) {
     else std::snprintf(unit, sizeof(unit), "CH%u selected  |  ADC codes", active + 1);
     labelText(unitLine, unit);
     labelText(storageLine, generatorControls ? "RUN/STOP OUTPUT   SELECT WAVE   MOVE FIELD"
-        : meter ? "RUN/STOP HOLD   SELECT REL   MOVE TREND" : status.detail ? status.detail : status.storage);
+        : meter ? "RUN/STOP HOLD   SELECT REL   MOVE TREND"
+        : decodeViewer ? "ARROWS SCROLL   SELECT DETAIL   MENU BACK" : status.detail ? status.detail : status.storage);
     labelText(radioLine, status.wireless);
 }
 
