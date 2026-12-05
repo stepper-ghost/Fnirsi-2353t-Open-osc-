@@ -23,6 +23,7 @@ env.BuildSources(
     env.subst("$BUILD_DIR/fnirsi-dsp"), str(dsp_root),
     src_filter=["-<*>"] + [f"+<{p.relative_to(dsp_root).as_posix()}>" for p in cmsis_dsp.SOURCES],
 )
+env.SConscript(str(root / "scripts/fnirsi_usb.py"), exports={"env": env})
 
 if stock := os.environ.get("OPENOSC_FNIRSI_STOCK"):
     env.Append(CPPDEFINES=["OPENOSC_FNIRSI_EMBED_FPGA"])
