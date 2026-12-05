@@ -15,6 +15,18 @@ uint32_t milliseconds();
 void delay(uint32_t ms);
 void feedWatchdog();
 void backlight(bool enabled);
+// Stock brightness range is 25–100%, in steps of five.
+void setBacklightBrightness(unsigned percent);
+unsigned backlightBrightness();
+
+struct BatteryStatus {
+    uint16_t adcCode;
+    bool valid;
+};
+
+// PB1/ADC1 channel 9, exposed as raw codes pending per-board voltage verification.
+void serviceBattery(uint32_t now);
+BatteryStatus batteryStatus();
 [[noreturn]] void powerOff();
 
 enum class Button : uint16_t {

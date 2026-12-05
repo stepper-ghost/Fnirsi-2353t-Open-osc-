@@ -13,6 +13,8 @@ constexpr uintptr_t GpioB = 0x40010c00;
 constexpr uintptr_t GpioC = 0x40011000;
 constexpr uintptr_t GpioD = 0x40011400;
 constexpr uintptr_t GpioE = 0x40011800;
+constexpr uintptr_t Adc1 = 0x40012400;
+constexpr uintptr_t Tmr10 = 0x40015000;
 constexpr uintptr_t Xmc = 0xa0000000;
 constexpr uintptr_t IomuxGmux3 = 0x40010030;
 constexpr uintptr_t WatchdogCommand = 0x40003000;
@@ -29,6 +31,7 @@ struct Pin {
 
 constexpr Pin PowerHold{GpioC, 9};
 constexpr Pin Backlight{GpioB, 8};
+constexpr Pin BatterySense{GpioB, 1};
 constexpr Pin PowerKey{GpioC, 8};
 constexpr Pin ParameterKey{GpioB, 7};
 constexpr Pin UpKey{GpioC, 13};
@@ -43,6 +46,7 @@ constexpr Button Matrix[][3] = {
 };
 
 enum class PinMode : uint32_t {
+    Analog = 0,
     PushPull = 0x3,
     PullInput = 0x8,
     AlternatePushPull = 0xb,
@@ -50,6 +54,13 @@ enum class PinMode : uint32_t {
 
 volatile uint32_t ticks;
 unsigned remainingPixels;
+unsigned brightness = 100;
+bool backlightEnabled;
+bool backlightPwmReady;
+bool batteryAdcReady;
+bool batteryReadingPending;
+uint32_t batteryStartedAt;
+BatteryStatus batteryReading{};
 
 void mode(Pin pin, PinMode value) {
     const unsigned shift = (pin.number & 7U) * 4U;
@@ -85,6 +96,45 @@ bool waitRegister(volatile uint32_t& value, uint32_t mask, uint32_t expected) {
         if ((value & mask) == expected) return true;
     }
     return false;
+}
+
+void enableApb2Peripheral(uint32_t mask) {
+    reg(Crm + 0x18) |= mask;
+    (void)static_cast<uint32_t>(reg(Crm + 0x18));
+    reg(Crm + 0x0c) |= mask;
+    reg(Crm + 0x0c) &= ~mask;
+}
+
+void initializeBacklightPwm() {
+    // Stock TMR10 CH1 on PB8, verified by the OpenScope-2C53T bench
+    // result in docs/re/system_map_corrections.md section 7.
+    enableApb2Peripheral(1U << 20);
+    reg(Tmr10 + 0x28) = CoreClockHz / 1000000U - 1U;
+    reg(Tmr10 + 0x2c) = 99;
+    reg(Tmr10 + 0x34) = 0;
+    reg(Tmr10 + 0x18) = 0x68; // PWM mode A, CH1 compare preload.
+    reg(Tmr10 + 0x20) = 1;    // Active-high CH1 output.
+    reg(Tmr10 + 0x44) = 1U << 15;
+    reg(Tmr10 + 0x14) = 1;    // Load the prescaler and initial duty.
+    reg(Tmr10 + 0x00) = 1;
+    mode(Backlight, PinMode::AlternatePushPull);
+    backlightPwmReady = true;
+}
+
+void initializeBatteryAdc() {
+    // Stock ADC1 sequence: OpenScope-2C53T master_init_decode_diff_2026-06-13.md.
+    constexpr uint32_t ResetCalibration = 1U << 3;
+    constexpr uint32_t Calibrate = 1U << 2;
+    enableApb2Peripheral(1U << 9);
+    mode(BatterySense, PinMode::Analog);
+    reg(Adc1 + 0x10) = 7U << 27; // Channel 9, 239.5-cycle sample.
+    reg(Adc1 + 0x34) = 9;        // First channel of a single conversion.
+    auto& control = reg(Adc1 + 0x08);
+    control = (7U << 17) | (1U << 20) | 1U; // Software trigger, right aligned, enabled.
+    control |= ResetCalibration;
+    if (!waitRegister(control, ResetCalibration, 0)) return;
+    control |= Calibrate;
+    batteryAdcReady = waitRegister(control, Calibrate, 0);
 }
 
 bool configureClock() {
@@ -166,6 +216,8 @@ bool initializeBoard() {
     for (const Pin pin : Columns) input(pin, true);
 
     if (!configureClock()) return false;
+    initializeBacklightPwm();
+    initializeBatteryAdc();
     reg(SysTick) = 0;
     reg(SysTick + 0x04) = CoreClockHz / 1000U - 1U;
     reg(SysTick + 0x08) = 0;
@@ -187,8 +239,46 @@ void feedWatchdog() {
 }
 
 void backlight(bool enabled) {
-    drive(Backlight, enabled);
+    backlightEnabled = enabled;
+    if (backlightPwmReady) {
+        reg(Tmr10 + 0x34) = enabled ? brightness : 0U;
+        if (!enabled) reg(Tmr10 + 0x14) = 1; // Blank before releasing the power latch.
+    } else {
+        drive(Backlight, enabled);
+    }
 }
+
+void setBacklightBrightness(unsigned percent) {
+    if (percent < 25) percent = 25;
+    if (percent > 100) percent = 100;
+    brightness = (percent + 2U) / 5U * 5U;
+    if (backlightEnabled) backlight(true);
+}
+
+unsigned backlightBrightness() { return brightness; }
+
+void serviceBattery(uint32_t now) {
+    constexpr uint32_t ConversionComplete = 1U << 1;
+    constexpr uint32_t SoftwareTrigger = 1U << 22;
+    if (!batteryAdcReady) return;
+    if (batteryReadingPending) {
+        if (reg(Adc1) & ConversionComplete) {
+            batteryReading = {static_cast<uint16_t>(reg(Adc1 + 0x4c) & 0x0fffU), true};
+            batteryReadingPending = false;
+        } else if (now - batteryStartedAt >= 10U) {
+            batteryReading.valid = false;
+            batteryReadingPending = false;
+        }
+        return;
+    }
+    if (now - batteryStartedAt < 1000U) return;
+    (void)static_cast<uint32_t>(reg(Adc1 + 0x4c)); // Clear any unread conversion.
+    reg(Adc1 + 0x08) |= SoftwareTrigger;
+    batteryStartedAt = now;
+    batteryReadingPending = true;
+}
+
+BatteryStatus batteryStatus() { return batteryReading; }
 
 [[noreturn]] void powerOff() {
     backlight(false);
