@@ -228,6 +228,9 @@ uint16_t buttons() {
 
 void initializeDisplay() {
     backlight(false);
+    // PD6 is the panel's active-low RESX. Set its latch before enabling output.
+    // OpenScope-2C53T #85/#90 confirmed the stock reset pin and bus timing.
+    output({GpioD, 6}, true);
     reg(Crm + 0x14) |= 1U << 8; // XMC clock
     (void)static_cast<uint32_t>(reg(Crm + 0x14));
     reg(IomuxGmux3) |= 1U << 27; // XMC does not use NADV.
@@ -238,7 +241,7 @@ void initializeDisplay() {
 
     reg(Xmc) = 0x5010; // 16-bit SRAM, write enable, separate write timing
     reg(Xmc + 0x04) = 0x02020424;
-    reg(Xmc + 0x104) = 0x00000202;
+    reg(Xmc + 0x104) = 0x00000a06; // 6 + 10 HCLK cycles at 240 MHz, 66.7 ns.
     reg(Xmc) |= 1U; // Enable bank 1, region 1.
     delay(50);
 
