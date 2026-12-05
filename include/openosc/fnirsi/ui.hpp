@@ -10,6 +10,7 @@ enum class UiAction : uint8_t {
     ToggleFft, NextDecoder, SaveCapture, ToggleWifi, ToggleBle, PowerOff,
     ToggleMeter, ToggleGenerator,
     RefreshScope, TriggerLevelUp, TriggerLevelDown,
+    RangeDown, RangeUp, ToggleCoupling, NextTriggerMode, NextTriggerSlope,
 };
 
 struct UiStatus {
@@ -28,10 +29,9 @@ struct UiStatus {
 };
 
 // Call after initializeDisplay().
-bool initializeUi();
+bool initializeUi(scope::SpectrumStorage& spectrum);
 UiAction serviceUi(uint32_t now);
-void showFrame(const scope::FrameView& frame);
-void showSpectrum(const scope::SpectrumStorage& spectrum);
+void showFrame(const scope::FrameView& frame, bool fft, unsigned channel, bool held);
 void clearUiRecord();
 void showDecode(const char* summary);
 void showUiStatus(const UiStatus& status);

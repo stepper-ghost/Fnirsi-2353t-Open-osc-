@@ -3,7 +3,15 @@
 #include "openosc/acquisition/spectrum.hpp"
 
 namespace openosc::plot {
-constexpr unsigned MaximumWidth = 320, MaximumHeight = 240, MaximumXYPoints = 640;
+constexpr unsigned MaximumWidth = 320, MaximumXYPoints = 640;
+#if defined(OPENOSC_FNIRSI_2C53T)
+// The 125-pixel FNIRSI plot keeps a one-bit history plane per trace to fit AT32 SRAM.
+constexpr unsigned MaximumHeight = 128;
+constexpr bool FinitePersistence = false;
+#else
+constexpr unsigned MaximumHeight = 240;
+constexpr bool FinitePersistence = true;
+#endif
 constexpr int16_t Missing = -32768;
 constexpr uint16_t InfinitePersistence=65535;
 enum class Mode : uint8_t { Time, XY, Spectrum, SpectrumOverlay };

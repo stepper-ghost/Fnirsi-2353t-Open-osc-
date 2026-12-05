@@ -41,8 +41,16 @@ void Painter::spectrum() {
         }
     }
     char low[24],high[24];
-    Format::quantity(model_.spectrumFrequency(0),"Hz",low,sizeof low);
-    Format::quantity(model_.spectrumFrequency(1000),"Hz",high,sizeof high);
+#if defined(OPENOSC_FNIRSI_2C53T)
+    if (!model_.metadata().timingVerified) {
+        low[0] = 0;
+        std::snprintf(high, sizeof high, "Bins");
+    } else
+#endif
+    {
+        Format::quantity(model_.spectrumFrequency(0),"Hz",low,sizeof low);
+        Format::quantity(model_.spectrumFrequency(1000),"Hz",high,sizeof high);
+    }
     const int lw=ui::Elements::textWidth(low)+2,hw=ui::Elements::textWidth(high)+2;
     const bool dbfs=options.scale==scope::SpectrumScale::Dbfs;
     if (!dbfs) {

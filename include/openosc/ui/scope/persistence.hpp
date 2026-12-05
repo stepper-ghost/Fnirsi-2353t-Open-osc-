@@ -17,7 +17,7 @@ public:
     const uint32_t *packedRow(unsigned channel,unsigned y) const; // Null for empty rows. First pixel in the low bits.
     bool infinite() const { return duration_==InfinitePersistence; }
     // One bit a pixel (three planes): an infinite persistence with no graded channel. Otherwise four.
-    bool bits() const { return infinite() && !graded_; }
+    bool bits() const { return !FinitePersistence || (infinite() && !graded_); }
     // The graded channels (bit 0 CH1, bit 1 CH2): a change clears every plane (the layout may change).
     void grade(uint8_t channels);
     bool graded(unsigned channel) const { return channel<2 && (graded_&(1U<<channel)); }
@@ -61,7 +61,7 @@ private:
     // Four-bit expiry never shortens retention. Its upper bound is
     // 15*ceil(duration/14) ms. Infinite persistence uses one bit per pixel in the same storage.
     static_assert(3*InfiniteStride<=2*FiniteStride, "Three infinite channels must fit in the finite bitmap");
-    uint32_t words_[2*MaximumHeight*FiniteStride]{};
+    uint32_t words_[MaximumHeight * (FinitePersistence ? 2 * FiniteStride : 3 * InfiniteStride)]{};
     uint8_t activeRows_[MaximumHeight]{};
     unsigned width_=0,height_=0;
     uint32_t tickAt_=0;

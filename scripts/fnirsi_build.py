@@ -10,6 +10,7 @@ Import("env")
 root = Path(env.subst("$PROJECT_DIR"))
 sys.path.insert(0, str(root / "scripts"))
 import cmsis_dsp
+import i18n
 
 env.Replace(PROGNAME="OpenOSC-FNIRSI-2C53T-guest")
 env.Append(
@@ -23,6 +24,16 @@ env.BuildSources(
     env.subst("$BUILD_DIR/fnirsi-dsp"), str(dsp_root),
     src_filter=["-<*>"] + [f"+<{p.relative_to(dsp_root).as_posix()}>" for p in cmsis_dsp.SOURCES],
 )
+# Keep the instrument's common English UI texts in resident flash.
+ui_catalog = Path(env.subst("$BUILD_DIR")) / "fnirsi-i18n"
+ui_header = ui_catalog / "openosc/i18n/text_id.hpp"
+ui_header.parent.mkdir(parents=True, exist_ok=True)
+header, source, _ = i18n.render(i18n.release_locales("en"))
+for path, content in ((ui_header, header), (ui_catalog / "catalog.cpp", source)):
+    if not path.exists() or path.read_text(encoding="utf-8") != content:
+        path.write_text(content, encoding="utf-8")
+env.Prepend(CPPPATH=[str(ui_catalog)])
+env.BuildSources(env.subst("$BUILD_DIR/fnirsi-ui-catalog"), str(ui_catalog), src_filter=["+<catalog.cpp>"])
 fatfs_root = root / "vendor/fatfs"
 env.Append(CPPPATH=[str(fatfs_root)])
 env.BuildSources(env.subst("$BUILD_DIR/fnirsi-fatfs"), str(fatfs_root), src_filter=["+<ff.c>"])

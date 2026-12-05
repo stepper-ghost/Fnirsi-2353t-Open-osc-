@@ -1,6 +1,9 @@
 #include "openosc/fnirsi/ui.hpp"
 #include "openosc/fnirsi/board.hpp"
+#include "openosc/fnirsi/measurement.hpp"
 #include "openosc/fnirsi/scope_tools.hpp"
+#include "openosc/ui/components/menu_row.hpp"
+#include "openosc/ui/waveform.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -11,13 +14,9 @@ namespace openosc::fnirsi {
 namespace {
 
 constexpr unsigned DrawRows = 10;
-constexpr int32_t ChartX = 42;
-constexpr int32_t ChartY = 44;
-constexpr int32_t ChartWidth = 270;
-constexpr int32_t ChartHeight = 125;
-// Keep the LVGL chart below its crowded-mode threshold. In crowded mode LVGL
-// allocates larger shared and per-series line descriptors on each partial flush.
-constexpr unsigned PlotBuckets = 240;
+constexpr int32_t ChartY = 36;
+constexpr int32_t ChartHeight = 133;
+static_assert(plot::PlotFrame::plotHeight(ChartHeight) <= int(plot::MaximumHeight));
 constexpr uint32_t DebounceMs = 25;
 constexpr uint32_t PowerHoldMs = 1500;
 constexpr uint32_t ScanMs = 2;
@@ -27,11 +26,11 @@ constexpr uint32_t Grid = 0x354857;
 constexpr uint32_t Text = 0xe9f1fb;
 constexpr uint32_t Muted = 0xa2b4c6;
 constexpr uint32_t Accent = 0x64d6ff;
-constexpr uint32_t Yellow = 0xf6d640;
-constexpr uint32_t Blue = 0x5ec6ff;
 
 struct MenuEntry { const char* label; UiAction action; };
 constexpr MenuEntry MenuItems[] = {
+    {"Scope display", UiAction::None},
+    {"Scope inputs", UiAction::None},
     {"FFT", UiAction::ToggleFft},
     {"Protocol decoder", UiAction::NextDecoder},
     {"Capture measurements", UiAction::RefreshScope},
@@ -42,28 +41,40 @@ constexpr MenuEntry MenuItems[] = {
     {"Signal generator", UiAction::ToggleGenerator},
 };
 constexpr unsigned MenuSize = sizeof(MenuItems) / sizeof(MenuItems[0]);
+enum class MenuPage { Root, Display, Input };
+enum class DisplayRow { View, FftLayout, Trace, Grid, Math, Window, FftScale, Persistence, Cursor, Reference, Count };
+constexpr MenuEntry InputItems[] = {
+    {"Input range", UiAction::RangeUp},
+    {"Coupling", UiAction::ToggleCoupling},
+    {"Trigger mode", UiAction::NextTriggerMode},
+    {"Trigger slope", UiAction::NextTriggerSlope},
+};
+constexpr unsigned InputSize = sizeof(InputItems) / sizeof(InputItems[0]);
+constexpr unsigned VisibleRows = 8;
 
 alignas(32) uint16_t drawBuffer[DisplayWidth * DrawRows];
 lv_obj_t* scopePlot;
-lv_obj_t* spectrumPlot;
-lv_chart_series_t* scopeSeries[2][2];
-lv_chart_series_t* spectrumSeries;
+WaveformWidget* waveform;
+plot::Options viewOptions;
+bool viewDirty = true;
+bool xyView;
+bool spectrumOverlay;
 lv_obj_t* statusLine;
 lv_obj_t* unitLine;
-lv_obj_t* axisUpper;
-lv_obj_t* axisCenter;
-lv_obj_t* axisLower;
 lv_obj_t* frameLine;
-lv_obj_t* spectrumLine;
 lv_obj_t* decodeLine;
 lv_obj_t* measurementsLine[2];
-lv_obj_t* triggerMarker;
 lv_obj_t* storageLine;
 lv_obj_t* radioLine;
 lv_obj_t* instrumentLine;
 lv_obj_t* menu;
-lv_obj_t* menuRows[MenuSize];
+lv_obj_t* menuTitle;
+ui::MenuRow menuRows[VisibleRows];
+ui::MenuPalette menuPalette;
 unsigned menuIndex;
+MenuPage menuPage;
+unsigned activeChannel;
+AcquisitionSettings menuInputs;
 uint16_t candidateButtons;
 uint16_t stableButtons;
 uint32_t buttonsChangedAt;
@@ -71,17 +82,19 @@ uint32_t buttonsSampledAt;
 uint32_t powerPressedAt;
 bool inputInitialized;
 bool powerDown;
-int32_t spectrumLimit;
-enum class Control { Timebase, View, Trigger };
+enum class Control { Timebase, View, Trigger, Cursor };
 Control control;
 bool controlInScope = true;
 bool fftVisible;
 bool showMeasurements;
-bool triggerVisible;
+bool timeCursor;
+bool secondCursor;
 uint32_t shownSamples;
 ScopeViewport viewport;
 ScopeMeasurements measurements[2];
 ScopeVoltageMeasurements voltageReadouts[2];
+bool triggerKnown;
+int16_t shownTrigger;
 
 void flush(lv_display_t* display, const lv_area_t* area, uint8_t* pixels) {
     const auto width = static_cast<unsigned>(lv_area_get_width(area));
@@ -117,24 +130,6 @@ lv_obj_t* label(lv_obj_t* parent, int32_t x, int32_t y, int32_t width,
     return widget;
 }
 
-lv_obj_t* chart(lv_obj_t* screen) {
-    lv_obj_t* widget = lv_chart_create(screen);
-    lv_obj_set_pos(widget, ChartX, ChartY);
-    lv_obj_set_size(widget, ChartWidth, ChartHeight);
-    lv_obj_set_style_bg_color(widget, lv_color_hex(PlotBackground), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(widget, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_color(widget, lv_color_hex(Grid), LV_PART_MAIN);
-    lv_obj_set_style_border_width(widget, 1, LV_PART_MAIN);
-    lv_obj_set_style_line_color(widget, lv_color_hex(Grid), LV_PART_MAIN);
-    lv_obj_set_style_line_width(widget, 1, LV_PART_MAIN);
-    lv_obj_set_style_pad_all(widget, 0, LV_PART_MAIN);
-    lv_obj_set_style_line_width(widget, 1, LV_PART_ITEMS);
-    lv_obj_set_style_size(widget, 0, 0, LV_PART_INDICATOR);
-    lv_chart_set_type(widget, LV_CHART_TYPE_LINE);
-    lv_chart_set_div_line_count(widget, 5, 9);
-    return widget;
-}
-
 const char* captureStatus(DataStatus status) {
     switch (status) {
     case DataStatus::Ok: return "Acquiring";
@@ -149,24 +144,156 @@ const char* captureStatus(DataStatus status) {
     }
 }
 
-void showMenuSelection() {
-    for (unsigned i = 0; i < MenuSize; ++i) {
-        lv_obj_set_style_text_color(menuRows[i], lv_color_hex(i == menuIndex ? Accent : Text), 0);
-        lv_obj_set_style_bg_color(menuRows[i], lv_color_hex(Grid), 0);
-        lv_obj_set_style_bg_opa(menuRows[i], i == menuIndex ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+unsigned menuSize() {
+    if (menuPage == MenuPage::Display) return unsigned(DisplayRow::Count);
+    if (menuPage == MenuPage::Input) return InputSize;
+    return MenuSize;
+}
+
+const char* displayRowName(DisplayRow row) {
+    using Id = i18n::TextId;
+    switch (row) {
+    case DisplayRow::View: return i18n::tr(Id::ControlsView);
+    case DisplayRow::FftLayout: return "FFT layout";
+    case DisplayRow::Trace: return i18n::tr(Id::ControlsTrace);
+    case DisplayRow::Grid: return i18n::tr(Id::ControlsGrid);
+    case DisplayRow::Math: return "Math";
+    case DisplayRow::Window: return i18n::tr(Id::ControlsFftWindow);
+    case DisplayRow::FftScale: return i18n::tr(Id::ControlsFftScale);
+    case DisplayRow::Persistence: return i18n::tr(Id::ControlsPersistence);
+    case DisplayRow::Cursor: return "Cursors";
+    case DisplayRow::Reference: return "Reference";
+    default: return "";
     }
 }
 
+const char* displayRowValue(DisplayRow row) {
+    using Id = i18n::TextId;
+    constexpr Id trace[] = {Id::ControlsVectors, Id::ControlsPoints, Id::ControlsEnvelope};
+    constexpr Id grid[] = {Id::ControlsGridFull, Id::ControlsGridMajor, Id::ControlsGridAxes, Id::ControlsGridNone};
+    constexpr const char* math[] = {"Off", "CH1 + CH2", "CH1 - CH2"};
+    constexpr const char* windows[] = {"Rectangular", "Hann", "Hamming", "Blackman"};
+    switch (row) {
+    case DisplayRow::View: return xyView ? "XY" : "Time";
+    case DisplayRow::FftLayout: return spectrumOverlay ? "Overlay" : "Spectrum";
+    case DisplayRow::Trace: return i18n::tr(trace[unsigned(viewOptions.style)]);
+    case DisplayRow::Grid: return i18n::tr(grid[unsigned(viewOptions.grid)]);
+    case DisplayRow::Math: return math[unsigned(viewOptions.math)];
+    case DisplayRow::Window: return windows[unsigned(viewOptions.spectrum.window)];
+    case DisplayRow::FftScale:
+        return i18n::tr(viewOptions.spectrum.scale == scope::SpectrumScale::Linear ? Id::ControlsLinear : Id::ControlsDbfs);
+    case DisplayRow::Persistence:
+        return viewOptions.persistenceMs ? "Infinite" : "Off";
+    case DisplayRow::Cursor:
+        if (timeCursor && viewOptions.cursors.voltage) return "Time + level";
+        if (timeCursor) return "Time";
+        return viewOptions.cursors.voltage ? "Level" : "Off";
+    case DisplayRow::Reference: return waveform->model().hasReference() ? "Clear" : "Capture";
+    default: return "";
+    }
+}
+
+void showInputMenu() {
+    char title[24], range[8];
+    std::snprintf(title, sizeof(title), "Scope inputs  CH%u", activeChannel + 1);
+    std::snprintf(range, sizeof(range), "%u", unsigned(menuInputs.range[activeChannel]));
+    constexpr const char* modes[] = {"Auto", "Normal", "Single"};
+    constexpr const char* slopes[] = {"Either", "Rising", "Falling"};
+    const char* values[] = {range, menuInputs.coupling[activeChannel] == scope::Coupling::Ac ? "AC" : "DC",
+                            modes[unsigned(menuInputs.triggerMode)], slopes[unsigned(menuInputs.triggerSlope)]};
+    labelText(menuTitle, title);
+    for (unsigned i = 0; i < InputSize; ++i)
+        menuRows[i].update(menu, 24 + int(i) * 21, 21, InputItems[i].label, values[i], i == menuIndex, menuPalette, 6, 276);
+    for (unsigned i = InputSize; i < VisibleRows; ++i) menuRows[i].visible(false);
+}
+
+void showMenuSelection() {
+    if (menuPage == MenuPage::Input) {
+        menuInputs = acquisitionSettings();
+        showInputMenu();
+        return;
+    }
+    const bool displayPage = menuPage == MenuPage::Display;
+    labelText(menuTitle, displayPage ? "Scope display" : "Options");
+    const unsigned size = menuSize();
+    const unsigned top = menuIndex < VisibleRows ? 0 : menuIndex - VisibleRows + 1;
+    for (unsigned i = 0; i < VisibleRows; ++i) {
+        const unsigned index = top + i;
+        auto& row = menuRows[i];
+        if (index < size) {
+            const auto option = DisplayRow(index);
+            row.update(menu, 24 + int(i) * 21, 21,
+                       displayPage ? displayRowName(option) : MenuItems[index].label,
+                       displayPage ? displayRowValue(option) : (MenuItems[index].action == UiAction::None ? ">" : ""),
+                       index == menuIndex, menuPalette, 6, 276);
+        }
+        row.visible(index < size);
+    }
+}
+
+void editDisplay(DisplayRow row) {
+    switch (row) {
+    case DisplayRow::View: xyView = !xyView; break;
+    case DisplayRow::FftLayout: spectrumOverlay = !spectrumOverlay; break;
+    case DisplayRow::Trace: viewOptions.style = plot::Style((unsigned(viewOptions.style) + 1) % 3); break;
+    case DisplayRow::Grid: viewOptions.grid = plot::Grid((unsigned(viewOptions.grid) + 1) % 4); break;
+    case DisplayRow::Math: viewOptions.math = plot::Math((unsigned(viewOptions.math) + 1) % 3); break;
+    case DisplayRow::Window:
+        viewOptions.spectrum.window = scope::SpectrumWindow((unsigned(viewOptions.spectrum.window) + 1) % 4);
+        break;
+    case DisplayRow::FftScale:
+        viewOptions.spectrum.scale = viewOptions.spectrum.scale == scope::SpectrumScale::Linear
+            ? scope::SpectrumScale::Dbfs : scope::SpectrumScale::Linear;
+        break;
+    case DisplayRow::Persistence:
+        viewOptions.persistenceMs = viewOptions.persistenceMs ? 0 : plot::InfinitePersistence;
+        break;
+    case DisplayRow::Cursor: {
+        const unsigned mode = ((unsigned(timeCursor) + 2 * unsigned(viewOptions.cursors.voltage)) + 1) % 4;
+        timeCursor = (mode & 1) != 0;
+        viewOptions.cursors.voltage = (mode & 2) != 0;
+        if (!mode && control == Control::Cursor) control = Control::Timebase;
+        break;
+    }
+    case DisplayRow::Reference:
+        if (waveform->model().hasReference()) waveform->clearReference();
+        else waveform->captureReference(viewOptions.cursors.channel);
+        break;
+    default: return;
+    }
+    viewDirty = true;
+}
+
 UiAction menuAction(uint16_t pressed) {
+    if (menuPage == MenuPage::Input && menuIndex == 0 && isPressed(pressed, Button::Left))
+        return UiAction::RangeDown;
     if (isPressed(pressed, Button::Menu) || isPressed(pressed, Button::Left)) {
-        visible(menu, false);
+        if (menuPage != MenuPage::Root) {
+            menuIndex = menuPage == MenuPage::Display ? 0 : 1;
+            menuPage = MenuPage::Root;
+            showMenuSelection();
+        } else visible(menu, false);
     } else if (isPressed(pressed, Button::Up)) {
-        menuIndex = (menuIndex + MenuSize - 1) % MenuSize;
+        menuIndex = (menuIndex + menuSize() - 1) % menuSize();
         showMenuSelection();
     } else if (isPressed(pressed, Button::Down)) {
-        menuIndex = (menuIndex + 1) % MenuSize;
+        menuIndex = (menuIndex + 1) % menuSize();
         showMenuSelection();
     } else if (isPressed(pressed, Button::Select) || isPressed(pressed, Button::Right)) {
+        if (menuPage == MenuPage::Input) return InputItems[menuIndex].action;
+        if (menuPage == MenuPage::Display) {
+            editDisplay(DisplayRow(menuIndex));
+            showMenuSelection();
+            return UiAction::RefreshScope;
+        }
+        if (menuIndex < 2) {
+            if (controlInScope) {
+                menuPage = menuIndex == 0 ? MenuPage::Display : MenuPage::Input;
+                menuIndex = 0;
+                showMenuSelection();
+            }
+            return UiAction::None;
+        }
         visible(menu, false);
         const auto action = MenuItems[menuIndex].action;
         if (action == UiAction::RefreshScope) showMeasurements = !showMeasurements;
@@ -177,21 +304,24 @@ UiAction menuAction(uint16_t pressed) {
 
 UiAction scopeAction(uint16_t pressed) {
     if (isPressed(pressed, Button::Menu)) {
+        showMenuSelection();
         visible(menu, true);
         return UiAction::None;
     }
     if (isPressed(pressed, Button::RunStop)) return UiAction::ToggleHold;
-    if (controlInScope && !fftVisible) {
+    if (controlInScope) {
         if (isPressed(pressed, Button::Auto)) {
             viewport.fit();
             control = Control::Timebase;
             return UiAction::RefreshScope;
         }
         if (isPressed(pressed, Button::Move)) {
-            control = control == Control::View ? Control::Timebase : Control::View;
-            return UiAction::None;
+            if (control == Control::View && (timeCursor || viewOptions.cursors.voltage)) control = Control::Cursor;
+            else control = control == Control::Timebase || control == Control::Trigger ? Control::View : Control::Timebase;
+            const bool focusChanged = timeCursor || viewOptions.cursors.voltage;
+            return focusChanged ? UiAction::RefreshScope : UiAction::None;
         }
-        if (isPressed(pressed, Button::Trigger)) {
+        if (!fftVisible && isPressed(pressed, Button::Trigger)) {
             control = control == Control::Trigger ? Control::Timebase : Control::Trigger;
             return UiAction::None;
         }
@@ -207,6 +337,24 @@ UiAction scopeAction(uint16_t pressed) {
         } else if (control == Control::Trigger) {
             if (isPressed(pressed, Button::Up)) return UiAction::TriggerLevelUp;
             if (isPressed(pressed, Button::Down)) return UiAction::TriggerLevelDown;
+        } else if (control == Control::Cursor) {
+            if (isPressed(pressed, Button::Select)) {
+                secondCursor = !secondCursor;
+                return UiAction::RefreshScope;
+            }
+            auto& x = secondCursor ? viewOptions.cursors.xB : viewOptions.cursors.xA;
+            auto& y = secondCursor ? viewOptions.cursors.yB : viewOptions.cursors.yA;
+            const int dx = int(isPressed(pressed, Button::Right)) - int(isPressed(pressed, Button::Left));
+            const int dy = int(isPressed(pressed, Button::Down)) - int(isPressed(pressed, Button::Up));
+            if (timeCursor && dx) x = uint16_t(std::clamp(int(x) + 10 * dx, 0, 1000));
+            if (viewOptions.cursors.voltage && dy) y = uint16_t(std::clamp(int(y) + 10 * dy, 0, 1000));
+            if (dx || dy) {
+                viewDirty = true;
+                return UiAction::RefreshScope;
+            }
+        } else if (!fftVisible) {
+            if (isPressed(pressed, Button::Up)) return UiAction::RangeUp;
+            if (isPressed(pressed, Button::Down)) return UiAction::RangeDown;
         }
     }
     if (isPressed(pressed, Button::Left)) return UiAction::TimebaseSlower;
@@ -276,7 +424,7 @@ void updateMeasurements(unsigned channel) {
 
 } // namespace
 
-bool initializeUi() {
+bool initializeUi(scope::SpectrumStorage& spectrum) {
     lv_init();
     lv_tick_set_cb(milliseconds);
     lv_display_t* display = lv_display_create(DisplayWidth, DisplayHeight);
@@ -292,30 +440,21 @@ bool initializeUi() {
     label(screen, 8, 4, 150, "OpenOSC   2C53T", Accent);
     statusLine = label(screen, 165, 4, 147, "Waiting for capture");
     lv_obj_set_style_text_align(statusLine, LV_TEXT_ALIGN_RIGHT, 0);
-    unitLine = label(screen, 8, 23, 303, "Signed ADC codes", Muted);
-    axisUpper = label(screen, 4, 43, 35, "127", Muted);
-    axisCenter = label(screen, 4, 99, 35, "0", Muted);
-    axisLower = label(screen, 4, 151, 35, "-128", Muted);
-    scopePlot = chart(screen);
-    lv_chart_set_axis_range(scopePlot, LV_CHART_AXIS_PRIMARY_Y, -128, 127);
-    for (unsigned channel = 0; channel < 2; ++channel) {
-        const auto color = lv_color_hex(channel == 0 ? Yellow : Blue);
-        for (auto& series : scopeSeries[channel])
-            series = lv_chart_add_series(scopePlot, color, LV_CHART_AXIS_PRIMARY_Y);
-    }
-    spectrumPlot = chart(screen);
-    spectrumSeries = lv_chart_add_series(spectrumPlot, lv_color_hex(Accent), LV_CHART_AXIS_PRIMARY_Y);
-    visible(spectrumPlot, false);
-    triggerMarker = lv_obj_create(screen);
-    lv_obj_remove_style_all(triggerMarker);
-    lv_obj_set_size(triggerMarker, 1, ChartHeight - 2);
-    lv_obj_set_clickable(triggerMarker, false);
-    lv_obj_set_style_bg_color(triggerMarker, lv_color_hex(Accent), 0);
-    lv_obj_set_style_bg_opa(triggerMarker, LV_OPA_80, 0);
-    visible(triggerMarker, false);
+    unitLine = label(screen, 8, 21, 303, "Signed ADC codes", Muted);
+    static plot::Storage plotStorage;
+    static WaveformWidget plotWidget(plotStorage, spectrum);
+    waveform = &plotWidget;
+    scopePlot = waveform->create(screen);
+    lv_obj_set_pos(scopePlot, plot::PlotFrame::ObjectX, ChartY);
+    lv_obj_set_size(scopePlot, plot::PlotFrame::ObjectWidth, ChartHeight);
+    Theme theme;
+    theme.background = PlotBackground;
+    theme.foreground = Text;
+    theme.grid = Grid;
+    waveform->colors(theme);
+    viewOptions.lockTrigger = false; // The viewport below is in actual record indices.
+    viewOptions.showTrigger = false;
     frameLine = label(screen, 8, 172, 304, "", Muted);
-    spectrumLine = label(screen, 8, 172, 304, "", Muted);
-    visible(spectrumLine, false);
     decodeLine = label(screen, 8, 190, 304, "", Text);
     for (unsigned i = 0; i < 2; ++i) {
         measurementsLine[i] = label(screen, 8, 172 + int32_t(i) * 18, 304, "");
@@ -328,18 +467,17 @@ bool initializeUi() {
     visible(instrumentLine, false);
 
     menu = lv_obj_create(screen);
-    lv_obj_set_pos(menu, 42, 19);
-    lv_obj_set_size(menu, 236, 201);
+    lv_obj_set_pos(menu, 15, 13);
+    lv_obj_set_size(menu, 290, 216);
     lv_obj_set_scrollable(menu, false);
     lv_obj_set_style_pad_all(menu, 0, 0);
     lv_obj_set_style_bg_color(menu, lv_color_hex(Background), 0);
     lv_obj_set_style_bg_opa(menu, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(menu, lv_color_hex(Grid), 0);
     lv_obj_set_style_border_width(menu, 1, 0);
-    label(menu, 10, 7, 210, "Options", Accent);
-    for (unsigned i = 0; i < MenuSize; ++i)
-        menuRows[i] = label(menu, 10, 27 + static_cast<int32_t>(i) * 18, 214, MenuItems[i].label);
-    label(menu, 10, 176, 215, "SELECT  Apply     MENU  Back", Muted);
+    menuTitle = label(menu, 10, 5, 210, "Options", Accent);
+    label(menu, 10, 195, 267, "SELECT  Apply     MENU  Back", Muted);
+    menuPalette = ui::MenuPalette::of(theme, Accent, MenuContrast::Theme);
     showMenuSelection();
     visible(menu, false);
     return true;
@@ -347,6 +485,7 @@ bool initializeUi() {
 
 UiAction serviceUi(uint32_t now) {
     if (!scopePlot) return UiAction::None;
+    waveform->service(now);
     lv_timer_handler();
     if (inputInitialized && now - buttonsSampledAt < ScanMs) return UiAction::None;
     buttonsSampledAt = now;
@@ -377,55 +516,67 @@ UiAction serviceUi(uint32_t now) {
     return isVisible(menu) ? menuAction(pressed) : scopeAction(pressed);
 }
 
-void showFrame(const scope::FrameView& frame) {
+void showFrame(const scope::FrameView& frame, bool fft, unsigned channel, bool held) {
     if (!scopePlot || !frame.valid()) return;
     const auto& meta = frame.metadata();
     shownSamples = meta.samples;
+    const unsigned selectedChannel = channel < 2 ? channel : 0;
     const auto window = viewport.window(shownSamples);
-    const unsigned count = std::min<unsigned>(window.count, PlotBuckets);
-    lv_chart_set_point_count(scopePlot, std::max(count, 2U));
-    for (unsigned i = 0; i < 2; ++i) {
-        const auto channel = static_cast<scope::Channel>(i);
-        if (showMeasurements) {
-            measurements[i] = readScopeMeasurements(frame, channel);
+    const auto mode = fft ? (spectrumOverlay ? plot::Mode::SpectrumOverlay : plot::Mode::Spectrum)
+                          : (xyView ? plot::Mode::XY : plot::Mode::Time);
+    const auto zoom = mode == plot::Mode::XY ? 1U : viewport.magnification();
+    const uint32_t panSpan = mode == plot::Mode::Spectrum ? meta.samples - window.count : meta.samples - 1;
+    const auto pan = int32_t(uint64_t(window.first) * plot::Options::PanFull / std::max(uint32_t(1), panSpan));
+    const bool time = timeCursor && meta.timingVerified;
+    if (viewDirty || viewOptions.mode != mode || viewOptions.zoom != zoom || viewOptions.panPpb != pan
+        || viewOptions.spectrum.channel != selectedChannel || viewOptions.cursors.channel != selectedChannel
+        || time != viewOptions.cursors.time) {
+        viewOptions.mode = mode;
+        viewOptions.zoom = uint16_t(zoom);
+        viewOptions.panPpb = pan;
+        viewOptions.spectrum.channel = uint8_t(selectedChannel);
+        viewOptions.cursors.channel = uint8_t(selectedChannel);
+        viewOptions.cursors.time = time;
+        waveform->configure(viewOptions);
+        viewDirty = false;
+    }
+    waveform->frontChannel(selectedChannel);
+    waveform->held(held);
+    plot::CursorLine focus = plot::CursorLine::None;
+    if (control == Control::Cursor && mode != plot::Mode::XY) {
+        if (time) focus = secondCursor ? plot::CursorLine::TimeB : plot::CursorLine::TimeA;
+        else if (viewOptions.cursors.voltage) focus = secondCursor ? plot::CursorLine::LevelB : plot::CursorLine::LevelA;
+    }
+    waveform->cursorFocus(focus);
+    waveform->setFrame(frame);
+
+    if (showMeasurements) {
+        for (unsigned i = 0; i < 2; ++i) {
+            measurements[i] = readScopeMeasurements(frame, scope::Channel(i));
             voltageReadouts[i] = scopeVoltages(measurements[i], meta.channels[i]);
         }
-        lv_chart_hide_series(scopePlot, scopeSeries[i][0], !meta.channels[i].enabled);
-        lv_chart_hide_series(scopePlot, scopeSeries[i][1], !meta.channels[i].enabled || count == window.count);
-        if (!meta.channels[i].enabled) continue;
-        auto* lower = lv_chart_get_series_y_array(scopePlot, scopeSeries[i][0]);
-        auto* upper = lv_chart_get_series_y_array(scopePlot, scopeSeries[i][1]);
-        auto cursor = frame.cursor(channel, window.first);
-        uint32_t first = 0;
-        for (unsigned bucket = 0; bucket < count; ++bucket) {
-            const uint32_t end = (bucket + 1U) * window.count / count;
-            int16_t minimum = INT16_MAX;
-            int16_t maximum = INT16_MIN;
-            const uint32_t read = cursor.run(end - first, [&](int16_t code) {
-                minimum = std::min(minimum, code);
-                maximum = std::max(maximum, code);
-            });
-            lower[bucket] = read ? minimum : LV_CHART_POINT_NONE;
-            upper[bucket] = read ? maximum : LV_CHART_POINT_NONE;
-            first = end;
-        }
-        if (count == 1) lower[1] = LV_CHART_POINT_NONE;
-    }
-    lv_chart_refresh(scopePlot);
-    triggerVisible = meta.triggered && window.contains(meta.triggerIndex);
-    if (triggerVisible) {
-        const int32_t x = ChartX + 1 + int32_t((meta.triggerIndex - window.first) * (ChartWidth - 3)
-                                             / std::max(uint32_t(1), window.count - 1));
-        lv_obj_set_pos(triggerMarker, x, ChartY + 1);
     }
 
     char text[64];
-    if (viewport.magnification() > 1) {
-        std::snprintf(text, sizeof(text), "%ux  |  points %lu-%lu of %lu", viewport.magnification(),
+    if (viewOptions.showsSpectrum()) {
+        const auto& result = waveform->model().spectrum();
+        if (result.valid && result.hasPeak && meta.timingVerified) {
+            char peak[24];
+            formatHertz(peak, sizeof(peak), result.peakHz);
+            std::snprintf(text, sizeof(text), "Peak %s", peak);
+        } else if (result.valid && result.hasPeak) {
+            std::snprintf(text, sizeof(text), "Peak bin %u | timing unverified", result.peakBin);
+        } else if (!meta.timingVerified) {
+            std::snprintf(text, sizeof(text), "Timing unverified");
+        } else {
+            text[0] = 0;
+        }
+    } else if (viewOptions.mode == plot::Mode::Time && zoom > 1) {
+        std::snprintf(text, sizeof(text), "%ux  |  points %lu-%lu of %lu", zoom,
                       static_cast<unsigned long>(window.first + 1),
                       static_cast<unsigned long>(window.first + window.count),
                       static_cast<unsigned long>(shownSamples));
-    } else if (meta.timingVerified && meta.samplesPerSecond.valid()) {
+    } else if (meta.timingVerified) {
         char rate[30];
         formatHertz(rate, sizeof(rate), meta.samplesPerSecond.value());
         std::snprintf(text, sizeof(text), "%lu points  |  %s sample rate",
@@ -437,67 +588,14 @@ void showFrame(const scope::FrameView& frame) {
     labelText(frameLine, text);
 }
 
-void showSpectrum(const scope::SpectrumStorage& spectrum) {
-    if (!spectrumPlot) return;
-    const auto& result = spectrum.result;
-    if (!result.valid || !result.bins) {
-        spectrumLimit = 0;
-        lv_chart_set_point_count(spectrumPlot, 2);
-        lv_chart_set_all_values(spectrumPlot, spectrumSeries, LV_CHART_POINT_NONE);
-        labelText(spectrumLine, "FFT waiting for a valid capture");
-        return;
-    }
-
-    const auto toMilliCodes = [](float codes) {
-        return codes >= 0 ? static_cast<int32_t>(std::min(codes * 1000.0f + 0.5f, 250000.0f)) : 0;
-    };
-    const int32_t maxCodes = std::max<int32_t>(1, (toMilliCodes(result.maximum) + 999) / 1000);
-    spectrumLimit = maxCodes;
-    lv_chart_set_axis_range(spectrumPlot, LV_CHART_AXIS_PRIMARY_Y, 0, maxCodes * 1000);
-    const unsigned bins = std::min<unsigned>(result.bins, scope::SpectrumStorage::Capacity / 2 + 1);
-    const unsigned count = std::min(bins, PlotBuckets);
-    lv_chart_set_point_count(spectrumPlot, count);
-    auto* values = lv_chart_get_series_y_array(spectrumPlot, spectrumSeries);
-    unsigned first = 0;
-    for (unsigned i = 0; i < count; ++i) {
-        const unsigned end = (i + 1U) * bins / count;
-        int32_t maximum = 0;
-        while (first < end) maximum = std::max(maximum, toMilliCodes(spectrum.amplitude[first++]));
-        values[i] = maximum;
-    }
-    lv_chart_refresh(spectrumPlot);
-    char text[64];
-    if (result.binHz > 0) {
-        char spacing[24];
-        formatHertz(spacing, sizeof(spacing), result.binHz);
-        if (result.hasPeak) {
-            char peak[24];
-            formatHertz(peak, sizeof(peak), result.peakHz);
-            std::snprintf(text, sizeof(text), "Peak %s  |  %s/bin", peak, spacing);
-        } else {
-            std::snprintf(text, sizeof(text), "%s/bin", spacing);
-        }
-    } else if (result.hasPeak) {
-        std::snprintf(text, sizeof(text), "Peak bin %u  |  timing unverified", result.peakBin);
-    } else {
-        std::snprintf(text, sizeof(text), "%u bins  |  timing unverified", bins);
-    }
-    labelText(spectrumLine, text);
-}
-
 void clearUiRecord() {
     if (!scopePlot) return;
-    for (const auto& channel : scopeSeries)
-        for (auto* series : channel) lv_chart_set_all_values(scopePlot, series, LV_CHART_POINT_NONE);
-    lv_chart_set_all_values(spectrumPlot, spectrumSeries, LV_CHART_POINT_NONE);
+    waveform->clear();
     labelText(frameLine, "");
-    labelText(spectrumLine, "FFT waiting for a valid capture");
     labelText(decodeLine, "");
     for (auto& value : measurements) value = {};
     for (auto& value : voltageReadouts) value = {};
-    triggerVisible = false;
     shownSamples = 0;
-    spectrumLimit = 0;
 }
 
 void showDecode(const char* summary) {
@@ -510,38 +608,44 @@ void showUiStatus(const UiStatus& status) {
     const bool scope = status.instrument == nullptr;
     controlInScope = scope;
     fftVisible = status.fft;
-    const bool showTrace = scope && !status.fft;
+    const bool showTrace = scope && (!status.fft || spectrumOverlay);
     const bool showReadouts = showTrace && showMeasurements;
     const unsigned active = status.selectedChannel < 2 ? status.selectedChannel : 0;
-    visible(scopePlot, scope && !status.fft);
-    visible(spectrumPlot, scope && status.fft);
-    visible(triggerMarker, showTrace && triggerVisible);
-    visible(frameLine, showTrace && !showReadouts);
-    visible(spectrumLine, scope && status.fft);
+    if (menuPage == MenuPage::Input && isVisible(menu)) {
+        const auto inputs = acquisitionSettings();
+        if (activeChannel != active || inputs.range[active] != menuInputs.range[active] ||
+            inputs.coupling[active] != menuInputs.coupling[active] || inputs.triggerMode != menuInputs.triggerMode ||
+            inputs.triggerSlope != menuInputs.triggerSlope) {
+            activeChannel = active;
+            menuInputs = inputs;
+            showInputMenu();
+        }
+    }
+    activeChannel = active;
+    visible(scopePlot, scope);
+    visible(frameLine, scope && !showReadouts);
     visible(decodeLine, scope && !showReadouts);
     for (auto* line : measurementsLine) visible(line, showReadouts);
     if (showReadouts) updateMeasurements(active);
-    visible(axisUpper, scope);
-    visible(axisCenter, scope);
-    visible(axisLower, scope);
     visible(instrumentLine, !scope);
     if (!scope) labelText(instrumentLine, status.reading);
-    if (scope && status.fft && spectrumLimit) {
-        char upper[16], center[16];
-        std::snprintf(upper, sizeof(upper), "%ld", static_cast<long>(spectrumLimit));
-        std::snprintf(center, sizeof(center), "%ld.%d",
-                      static_cast<long>(spectrumLimit / 2), spectrumLimit % 2 ? 5 : 0);
-        labelText(axisUpper, upper);
-        labelText(axisCenter, center);
-    } else {
-        labelText(axisUpper, status.fft ? "" : "127");
-        labelText(axisCenter, status.fft ? "" : "0");
+    const bool known = scope && status.triggerLevelKnown;
+    if (known && (!triggerKnown || shownTrigger != status.triggerLevel)) {
+        shownTrigger = status.triggerLevel;
+        waveform->trigger(scope::Channel::Ch1, shownTrigger);
     }
-    labelText(axisLower, status.fft ? "0" : "-128");
+    if (viewOptions.showTrigger != known) {
+        viewOptions.showTrigger = known;
+        waveform->configure(viewOptions);
+    }
+    triggerKnown = known;
     char unit[64];
     if (!scope) std::snprintf(unit, sizeof(unit), "%s", status.instrument);
-    else if (status.fft) std::snprintf(unit, sizeof(unit), "CH%u FFT amplitude (ADC codes)", active + 1);
     else if (control == Control::View) std::snprintf(unit, sizeof(unit), "View  |  Left/Right pan  |  Up/Down zoom");
+    else if (control == Control::Cursor)
+        std::snprintf(unit, sizeof(unit), "Cursor %c  |  SELECT changes cursor  |  Arrows move", secondCursor ? 'B' : 'A');
+    else if (status.fft) std::snprintf(unit, sizeof(unit), "CH%u FFT%s", active + 1, spectrumOverlay ? " + time" : "");
+    else if (xyView) std::snprintf(unit, sizeof(unit), "XY  |  CH1 horizontal, CH2 vertical");
     else if (control == Control::Trigger && status.triggerLevelKnown)
         std::snprintf(unit, sizeof(unit), "CH1 trigger %d ADC codes  |  Up/Down", int(status.triggerLevel));
     else if (control == Control::Trigger)

@@ -21,6 +21,9 @@ void Painter::scales() {
             }
         }
     if ((o.mode == Mode::Time || o.mode == Mode::SpectrumOverlay) &&
+#if defined(OPENOSC_FNIRSI_2C53T)
+        m.timingVerified &&
+#endif
         Format::quantity(DisplayScale::secondsPerDivision(view, m), "s", value, sizeof value)) {
         std::snprintf(label, sizeof label, "%s/div", value);
         text(label, view.width - 98, view.height - 14, palette_.readout, 96);

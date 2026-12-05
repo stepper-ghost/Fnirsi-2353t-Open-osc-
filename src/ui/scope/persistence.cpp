@@ -87,12 +87,14 @@ void Persistence::clearPlane(unsigned c) {
 }
 void Persistence::clear() { clearPixels(); duration_=0; }
 void Persistence::grade(uint8_t channels) {
+    if (!FinitePersistence) return;
     channels &= 3;
     if (channels==graded_) return;
     clearPixels();
     graded_=channels;
 }
 bool Persistence::advance(uint32_t now, uint16_t duration) {
+    if (!FinitePersistence && duration && duration != InfinitePersistence) duration = 0;
     if (duration_ != duration) {
         const bool changed=hasPixels();
         if (changed) clearPixels();
@@ -103,7 +105,7 @@ bool Persistence::advance(uint32_t now, uint16_t duration) {
     // Density planes have their own clocks.
     const auto trails=uint8_t(activeChannels_&~graded_);
     if (!trails) { tickAt_=now; return false; }
-    if (!duration_ || infinite()) return false;
+    if (!FinitePersistence || !duration_ || infinite()) return false;
     // The UI loop may service the trail with a time sampled before its latest projection.
     const auto elapsed=int32_t(now-tickAt_);
     if (elapsed<=0) return false;
