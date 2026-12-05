@@ -33,7 +33,6 @@ constexpr uint32_t SpiMasterMode3 = (1u << 9) | (1u << 8) | (1u << 6) | 7u;
 constexpr uint32_t SpiArmDivider = 7u << 3; // APB1 / 256, capture uses APB1 / 2.
 constexpr uint32_t PollMs = 30; // Experiments 53–54.
 constexpr unsigned TriggerMidpoint = AcquisitionSamples / 2;
-constexpr uint8_t DefaultTriggerThreshold = 0xad;
 #if defined(OPENOSC_FNIRSI_EMBED_FPGA)
 constexpr const uint8_t *Bitstream = openosc_fnirsi_fpga_start;
 constexpr bool HasBitstream = true;
@@ -137,8 +136,6 @@ void configureTriggerReferences() {
     pinMode(GpioA, 4, 0); // CH1 DAC analog pin.
     update(Dac, 0xffff, 0x3c); // Buffered software trigger, enable last.
     reg(Dac) |= bit(0);
-    reg(Dac + 8) = 2048;
-    reg(Dac + 4) = bit(0);
 
     pinMode(GpioA, 6, 9); // CH2 PWM DAC via TMR13 CH1.
     reg(Timer13) = 0;
@@ -146,27 +143,44 @@ void configureTriggerReferences() {
     reg(Timer13 + 0x2c) = 4094;
     reg(Timer13 + 0x18) = 0x70;
     reg(Timer13 + 0x20) = 3;
-    reg(Timer13 + 0x34) = 2544; // OpenScope coldtrace bench arm; never used as calibration.
     reg(Timer13 + 0x14) = bit(0);
     reg(Timer13) = bit(0);
 }
 
-void configureFrontend() {
-    // PC1 low/PC2 high routes both ADCs (EXP-38). Coarse range 5 on each channel,
-    // control word 0x0a from the two stock mux functions, no volts/code claimed.
+void configureFrontend(const AcquisitionSettings &settings) {
+    // Both stock range functions use this same four-bit ladder with their
+    // respective channel's pins (OpenScope desk sweep 2026-08-15, section 4).
+    constexpr uint8_t Relay[] = {0x07, 0x0a, 0x0e, 0x0c, 0x02, 0x06};
+    static_assert(sizeof Relay == LastAcquisitionRange - FirstAcquisitionRange + 1);
+    const unsigned range1 = settings.range[0] - FirstAcquisitionRange;
+    const unsigned range2 = settings.range[1] - FirstAcquisitionRange;
+    const uint8_t first = Relay[range1];
+    const uint8_t second = Relay[range2];
+    // PC1 low/PC2 high routes both ADCs (EXP-38).
     output(GpioC, 1, false);
     output(GpioC, 2, true);
-    output(GpioC, 12, false);
-    output(GpioE, 4, true);
-    output(GpioE, 5, false);
-    output(GpioE, 6, true);
-    output(GpioA, 15, false);
-    output(GpioB, 11, true);
-    output(GpioB, 10, false);
-    output(GpioA, 10, true);
-    output(GpioD, 12, true); // CH1 DC.
-    output(GpioD, 13, true); // CH2 DC.
+    output(GpioC, 12, first & bit(0));
+    output(GpioE, 4, first & bit(1));
+    output(GpioE, 5, first & bit(2));
+    output(GpioE, 6, first & bit(3));
+    output(GpioA, 15, second & bit(0));
+    output(GpioB, 11, second & bit(1));
+    output(GpioB, 10, second & bit(2));
+    output(GpioA, 10, second & bit(3));
+    output(GpioD, 12, settings.coupling[0] == scope::Coupling::Dc);
+    output(GpioD, 13, settings.coupling[1] == scope::Coupling::Dc);
 
+    // EXP-07/08 measured these startup reference codes on bench unit #1.
+    // Range 5 keeps the later coldtrace settings tested in EXP-38.
+    // These are starting operating points. Neither code sets a measured ADC zero.
+    constexpr uint16_t Ch1Reference[] = {727, 2048, 2079, 2255, 2359, 2395};
+    constexpr uint16_t Ch2Reference[] = {827, 2544, 2171, 2303, 2431, 2461};
+    reg(Dac + 8) = Ch1Reference[range1];
+    reg(Dac + 4) = bit(0);
+    reg(Timer13 + 0x34) = Ch2Reference[range2];
+}
+
+void configureHandover() {
     // Latch the falling PC0 handover strobe in EXINT0. Enable edge detection
     // in the EXINT peripheral and keep its NVIC delivery disabled.
     drive(GpioC, 0, true);
@@ -213,20 +227,30 @@ bool varied(const uint8_t (&samples)[AcquisitionSamples]) {
 }
 
 DataStatus initialization = DataStatus::NoData;
-uint8_t timebase = DefaultTimebase;
-uint8_t triggerThreshold = DefaultTriggerThreshold;
+AcquisitionSettings applied;
+bool hardwareSynchronized = false;
+bool singleComplete = false;
 uint32_t nextPoll = 0;
 uint32_t nextFreeRun = 0;
 uint8_t raw[2][AcquisitionSamples];
 uint16_t converted[AcquisitionSamples];
 scope::FrameMetadata metadata;
-ScopeCalibration userCalibration[2];
+ScopeCalibration userCalibration[2][LastAcquisitionRange - FirstAcquisitionRange + 1][2];
 
-void captureSettledAfter(uint32_t now) {
+ScopeCalibration &activeCalibration(unsigned channel) {
+    return userCalibration[channel][applied.range[channel] - FirstAcquisitionRange][unsigned(applied.coupling[channel])];
+}
+
+uint32_t recordFillMs(Rational rate) {
+    return uint32_t((uint64_t(AcquisitionSamples) * 1000 * rate.denominator + rate.numerator - 1) / rate.numerator);
+}
+
+void captureSettledAfter(uint32_t now, bool relays = false) {
     metadata.samples = 0; // A frame from the previous front-end state cannot be returned.
-    const uint32_t fill = uint32_t(AcquisitionSamples * 1000 / acquisitionRate(timebase).value());
-    nextPoll = now + fill + PollMs;
+    const uint32_t fill = recordFillMs(acquisitionRate(applied.timebase));
+    nextPoll = now + fill + (relays ? 100 : PollMs);
     nextFreeRun = nextPoll;
+    singleComplete = false;
 }
 }
 
@@ -238,8 +262,20 @@ Rational acquisitionRate(uint8_t code) {
     return {tenths[code - 0x0d], 10};
 }
 
+bool AcquisitionSettings::valid() const {
+    if (!acquisitionRate(timebase).valid() || triggerLevel < -127 || triggerLevel > 126
+        || unsigned(triggerMode) > unsigned(scope::TriggerMode::Single)
+        || unsigned(triggerSlope) > unsigned(AcquisitionSlope::Falling)) return false;
+    for (unsigned c = 0; c < 2; ++c) {
+        if (range[c] < FirstAcquisitionRange || range[c] > LastAcquisitionRange
+            || unsigned(coupling[c]) > unsigned(scope::Coupling::Ac)) return false;
+    }
+    return true;
+}
+
 DataStatus initializeAcquisition() {
     if constexpr (!HasBitstream) return DataStatus::NoData;
+    if (initialization == DataStatus::Ok) return hardwareSynchronized ? initialization : resumeAcquisition();
     if (initialization != DataStatus::NoData) return initialization;
     initialization = DataStatus::HardwareError;
 
@@ -292,7 +328,8 @@ DataStatus initializeAcquisition() {
     pinMode(GpioB, FpgaClock, 9);
     pinMode(GpioB, FpgaMosi, 9);
     delay(600);
-    constexpr uint8_t arm[][2] = {{0x01, 0x08}, {0x02, 0x03}, {0x06, 0}, {0x07, 0}, {0x08, DefaultTriggerThreshold}};
+    constexpr uint8_t bootThreshold = uint8_t(AcquisitionSettings{}.triggerLevel + 128);
+    constexpr uint8_t arm[][2] = {{0x01, 0x08}, {0x02, 0x03}, {0x06, 0}, {0x07, 0}, {0x08, bootThreshold}};
     for (const auto &command : arm) {
         if (!runtimeRegister(command[0], command[1])) return initialization;
         delay(2);
@@ -302,7 +339,7 @@ DataStatus initializeAcquisition() {
     bool statusRead = exchange(0x03, spare);
     for (unsigned i = 0; i < 4 && statusRead; ++i) statusRead = exchange(0xff, spare);
     select(false);
-    if (!statusRead || !runtimeRegister(0x01, timebase)) return initialization;
+    if (!statusRead || !runtimeRegister(0x01, applied.timebase)) return initialization;
     reg(Spi3) = SpiMasterMode3;
     initialization = DataStatus::Ok;
     return resumeAcquisition();
@@ -311,37 +348,82 @@ DataStatus initializeAcquisition() {
 DataStatus resumeAcquisition() {
     if (initialization != DataStatus::Ok) return initialization;
     configureTriggerReferences();
-    configureFrontend();
-    captureSettledAfter(milliseconds());
-    if (!runtimeRegister(0x01, timebase) || !runtimeRegister(0x08, triggerThreshold))
+    configureFrontend(applied);
+    configureHandover();
+    hardwareSynchronized = runtimeRegister(0x01, applied.timebase)
+        && runtimeRegister(0x08, uint8_t(applied.triggerLevel + 128));
+    captureSettledAfter(milliseconds(), true);
+    return hardwareSynchronized ? DataStatus::Ok : DataStatus::HardwareError;
+}
+
+AcquisitionSettings acquisitionSettings() {
+    return applied;
+}
+
+DataStatus configureAcquisition(const AcquisitionSettings &settings) {
+    if (!settings.valid()) return DataStatus::InvalidArgument;
+    if (initialization != DataStatus::Ok) return initialization;
+    if (!hardwareSynchronized) return DataStatus::HardwareError;
+
+    const bool rate = settings.timebase != applied.timebase;
+    const bool level = settings.triggerLevel != applied.triggerLevel;
+    const bool relays = settings.range[0] != applied.range[0] || settings.range[1] != applied.range[1]
+        || settings.coupling[0] != applied.coupling[0] || settings.coupling[1] != applied.coupling[1];
+    const bool trigger = settings.triggerMode != applied.triggerMode || settings.triggerSlope != applied.triggerSlope;
+    if (relays) configureFrontend(settings);
+    // Rewrite the active rate after a relay change to invalidate the FPGA's
+    // old acquisition before accepting any frame with the new channel metadata.
+    if (((rate || relays) && !runtimeRegister(0x01, settings.timebase))
+        || (level && !runtimeRegister(0x08, uint8_t(settings.triggerLevel + 128)))) {
+        // A timed-out SPI write may still have reached the device. Restore
+        // both old values before exposing another frame.
+        if (relays) configureFrontend(applied);
+        hardwareSynchronized = runtimeRegister(0x01, applied.timebase)
+            && runtimeRegister(0x08, uint8_t(applied.triggerLevel + 128));
+        captureSettledAfter(milliseconds(), relays);
         return DataStatus::HardwareError;
+    }
+    applied = settings;
+    if (rate || level || relays) captureSettledAfter(milliseconds(), relays);
+    else if (trigger) singleComplete = false;
     return DataStatus::Ok;
+}
+
+DataStatus armAcquisition() {
+    if (initialization != DataStatus::Ok) return initialization;
+    if (!hardwareSynchronized) return DataStatus::HardwareError;
+    singleComplete = false;
+    return DataStatus::Ok;
+}
+
+bool acquisitionSingleComplete() {
+    return singleComplete;
 }
 
 DataStatus setAcquisitionTimebase(uint8_t code) {
-    const Rational rate = acquisitionRate(code);
-    if (!rate.valid()) return DataStatus::Unsupported;
-    if (initialization != DataStatus::Ok) return initialization;
-    if (code == timebase) return DataStatus::Ok;
-    if (!runtimeRegister(0x01, code)) return DataStatus::HardwareError;
-    timebase = code;
-    captureSettledAfter(milliseconds());
-    return DataStatus::Ok;
+    if (!acquisitionRate(code).valid()) return DataStatus::Unsupported;
+    auto settings = applied;
+    settings.timebase = code;
+    return configureAcquisition(settings);
 }
 
 DataStatus setAcquisitionTriggerLevel(int16_t signedCode) {
-    if (signedCode < -127 || signedCode > 126) return DataStatus::InvalidArgument;
-    if (initialization != DataStatus::Ok) return initialization;
-    const auto rawCode = uint8_t(signedCode + 128);
-    if (rawCode == triggerThreshold) return DataStatus::Ok;
-    if (!runtimeRegister(0x08, rawCode)) return DataStatus::HardwareError;
-    triggerThreshold = rawCode;
-    captureSettledAfter(milliseconds());
-    return DataStatus::Ok;
+    auto settings = applied;
+    settings.triggerLevel = signedCode;
+    return configureAcquisition(settings);
 }
 
 int16_t acquisitionTriggerLevel() {
-    return int16_t(triggerThreshold) - 128;
+    return applied.triggerLevel;
+}
+
+FactoryScopeTrim factoryAcquisitionTrim(scope::Channel channel) {
+    const unsigned c = unsigned(channel);
+    if (c >= 2) return {};
+    // All supported stock timebase codes are >= 5 and therefore use bank 0.
+    const auto *page = reinterpret_cast<const uint8_t *>(FactoryScopeCalibration::Address);
+    return FactoryScopeCalibration::trim(page, FactoryScopeCalibration::Bytes, channel,
+                                         FactoryScopeCalibration::bank(applied.timebase, 0), applied.range[c]);
 }
 
 DataStatus setAcquisitionCalibration(scope::Channel channel, ScopeCalibrationPoint first, ScopeCalibrationPoint second) {
@@ -349,25 +431,26 @@ DataStatus setAcquisitionCalibration(scope::Channel channel, ScopeCalibrationPoi
     if (index >= 2) return DataStatus::InvalidArgument;
     const auto calibration = ScopeCalibration::fromPoints(first, second);
     if (!calibration.valid()) return DataStatus::InvalidArgument;
-    userCalibration[index] = calibration;
+    activeCalibration(index) = calibration;
     return DataStatus::Ok;
 }
 
 DataStatus clearAcquisitionCalibration(scope::Channel channel) {
     const unsigned index = unsigned(channel);
     if (index >= 2) return DataStatus::InvalidArgument;
-    userCalibration[index] = {};
+    activeCalibration(index) = {};
     return DataStatus::Ok;
 }
 
 ScopeCalibration acquisitionCalibration(scope::Channel channel) {
     const unsigned index = unsigned(channel);
-    return index < 2 ? userCalibration[index] : ScopeCalibration{};
+    return index < 2 ? activeCalibration(index) : ScopeCalibration{};
 }
 
 DataStatus serviceAcquisition(uint32_t now) {
     if (initialization != DataStatus::Ok) return initialization;
-    if (int32_t(now - nextPoll) < 0) return DataStatus::Busy;
+    if (!hardwareSynchronized) return DataStatus::HardwareError;
+    if (singleComplete || int32_t(now - nextPoll) < 0) return DataStatus::Busy;
     nextPoll = now + PollMs;
     reg(Exint + 0x14) = bit(0);
     uint8_t markers[2];
@@ -378,12 +461,13 @@ DataStatus serviceAcquisition(uint32_t now) {
     reg(NvicClearPending) = bit(Exint0Irq);
     const bool marked = markers[0] == 0x80 || markers[1] == 0x80;
     if (!marked && !varied(raw[0]) && !varied(raw[1])) return DataStatus::NoData;
-    const Rational rate = acquisitionRate(timebase);
-    const uint32_t fill = uint32_t(AcquisitionSamples * 1000 / rate.value());
+    const Rational rate = acquisitionRate(applied.timebase);
+    const uint32_t fill = recordFillMs(rate);
+    const bool automatic = applied.triggerMode == scope::TriggerMode::Auto;
     if (handover) {
         nextPoll = now + fill + 100; // Begin polling before the next possible handover.
         nextFreeRun = now + std::min(uint32_t(1000), 3 * fill + 230);
-    } else if (int32_t(now - nextFreeRun) < 0) {
+    } else if (!automatic || int32_t(now - nextFreeRun) < 0) {
         return DataStatus::Busy;
     }
 
@@ -396,18 +480,23 @@ DataStatus serviceAcquisition(uint32_t now) {
     next.layout = scope::Layout::Linear;
     next.correctParallelAdcGlitches = false;
     for (unsigned i = 0; i < 2; ++i) {
-        const auto& calibration = userCalibration[i];
-        if (!calibration.valid()) continue;
         auto& channel = next.channels[i];
+        channel.coupling = applied.coupling[i];
+        const auto& calibration = activeCalibration(i);
+        if (!calibration.valid()) continue;
         channel.calibrated = true;
         channel.voltsPerCode = calibration.voltsPerCode;
         channel.zeroCode = calibration.zeroCode;
+        // Eight divisions span the 256-code display range.
+        const double mv = std::clamp(calibration.voltsPerCode * 32 * 1000, 1.0, double(UINT32_MAX));
+        channel.millivoltsPerDivision = uint32_t(mv + 0.5);
     }
     const bool ordered = handover && (findRotation(raw[0], next.origin) || findRotation(raw[1], next.origin));
     if (ordered) {
         // EXP-53 found the crossing within 24 points of the middle of the
         // ordered record. Locate the closest actual CH1 crossing on either edge.
         unsigned nearest = 25;
+        const auto triggerThreshold = uint8_t(applied.triggerLevel + 128);
         for (unsigned point = TriggerMidpoint - 24; point <= TriggerMidpoint + 24; ++point) {
             const uint8_t before = raw[0][(next.origin + point - 1) % AcquisitionSamples];
             const uint8_t after = raw[0][(next.origin + point) % AcquisitionSamples];
@@ -416,17 +505,21 @@ DataStatus serviceAcquisition(uint32_t now) {
                 nearest = distance;
                 next.triggered = true;
                 next.triggerIndex = point;
-                next.triggerEdge = {int16_t(triggerThreshold - 128), scope::Channel::Ch1, after > before, true};
+                next.triggerEdge = {applied.triggerLevel, scope::Channel::Ch1, after > before, true};
             }
         }
     }
-    next.timingVerified = next.triggered && timebase != 0x0d;
+    next.timingVerified = next.triggered && applied.timebase != 0x0d;
+    if (next.triggered && applied.triggerSlope != AcquisitionSlope::Either
+        && next.triggerEdge.rising != (applied.triggerSlope == AcquisitionSlope::Rising)) next.clearTrigger();
+    if (!automatic && !next.triggered) return DataStatus::Busy;
 
     // FPGA bytes use offset binary. OpenOSC record words use signed ADC codes.
     // Preserve all 256 codes. The stock -28 clamp is a display transform.
     for (unsigned i = 0; i < AcquisitionSamples; ++i)
         converted[i] = uint16_t(raw[0][i] ^ 0x80) | (uint16_t(raw[1][i] ^ 0x80) << 8);
     metadata = next;
+    singleComplete = applied.triggerMode == scope::TriggerMode::Single;
     return DataStatus::Ok;
 }
 
