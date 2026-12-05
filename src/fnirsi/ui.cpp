@@ -1,12 +1,16 @@
 #include "openosc/fnirsi/ui.hpp"
+#include "openosc/acquisition/bode.hpp"
 #include "openosc/fnirsi/board.hpp"
 #include "openosc/fnirsi/measurement.hpp"
 #include "openosc/fnirsi/scope_tools.hpp"
+#include "openosc/ui/components/generator_preview.hpp"
 #include "openosc/ui/components/menu_row.hpp"
 #include "openosc/ui/components/meter_reading.hpp"
 #include "openosc/ui/components/meter_summary.hpp"
 #include "openosc/ui/components/meter_trend.hpp"
+#include "openosc/ui/components/parameter_bar.hpp"
 #include "openosc/ui/format/meter.hpp"
+#include "openosc/ui/scope/format.hpp"
 #include "openosc/ui/waveform.hpp"
 
 #include <algorithm>
@@ -30,6 +34,7 @@ constexpr uint32_t Grid = 0x354857;
 constexpr uint32_t Text = 0xe9f1fb;
 constexpr uint32_t Muted = 0xa2b4c6;
 constexpr uint32_t Accent = 0x64d6ff;
+constexpr uint32_t GeneratorAccent = 0xfb923c;
 
 struct MenuEntry { const char* label; UiAction action; };
 constexpr MenuEntry MenuItems[] = {
@@ -40,6 +45,7 @@ constexpr MenuEntry MenuItems[] = {
     {"Capture measurements", UiAction::RefreshScope},
     {"Store capture", UiAction::SaveCapture},
     {"Recall last", UiAction::RecallCapture},
+    {"Bode sweep", UiAction::BodeToggle},
     {"Wi-Fi access point", UiAction::ToggleWifi},
     {"Bluetooth", UiAction::ToggleBle},
     {"Multimeter", UiAction::ToggleMeter},
@@ -82,6 +88,17 @@ dmm::TemperatureAxis meterTemperatureAxis;
 ui::ReadingFonts meterFonts;
 bool meterControls, showMeterTrend, meterRedraw;
 uint32_t lastMeterDraw;
+lv_obj_t* generatorPanel;
+lv_obj_t* generatorRate;
+lv_obj_t* generatorApplied;
+lv_obj_t* bodeLine;
+ui::GeneratorPreview generatorPreview;
+ui::ParameterBar generatorFields;
+enum class GeneratorField { Frequency, Duty, Level };
+GeneratorField generatorField;
+bool generatorControls, generatorHasDuty, generatorHasLevel;
+bool generatorRedraw;
+uint32_t lastGeneratorDraw;
 lv_obj_t* menu;
 lv_obj_t* menuTitle;
 ui::MenuRow menuRows[VisibleRows];
@@ -145,7 +162,7 @@ lv_obj_t* label(lv_obj_t* parent, int32_t x, int32_t y, int32_t width,
     return widget;
 }
 
-lv_obj_t* meterContainer(lv_obj_t* parent, int x, int y, int width, int height) {
+lv_obj_t* instrumentContainer(lv_obj_t* parent, int x, int y, int width, int height) {
     auto* panel = lv_obj_create(parent);
     lv_obj_remove_style_all(panel);
     lv_obj_set_pos(panel, x, y);
@@ -160,12 +177,12 @@ void createMeterPanel(lv_obj_t* screen, Theme theme) {
     theme.accent = Accent;
     meterLook = ui::MeterStyles::look(ui::MeterStyles::Dark, ui::MeterStyles::Ibm, MeterAppearance(), theme, Accent);
     meterFonts = ui::MeterStyles::reading(ui::MeterStyles::Ibm, 56);
-    meterPanel = meterContainer(screen, 0, 35, DisplayWidth, 172);
+    meterPanel = instrumentContainer(screen, 0, 35, DisplayWidth, 172);
     meterValue = ui::Elements::label(meterPanel, "");
     meterUnit = ui::Elements::label(meterPanel, "");
     lv_obj_set_style_text_font(meterUnit, ui::Elements::font(24), 0);
     ui::Elements::textColor(meterUnit, meterLook.color(MeterRole::Unit));
-    auto* summary = meterContainer(meterPanel, 12, 88, ui::MeterSummary::Width, ui::MeterSummary::Height);
+    auto* summary = instrumentContainer(meterPanel, 12, 88, ui::MeterSummary::Width, ui::MeterSummary::Height);
     meterSummary.create(summary, meterPanel, meterPanel);
     meterSummary.palette(meterLook);
     meterSummary.metaRow(0, 27, 13, 308);
@@ -217,6 +234,113 @@ void updateMeterPanel(const UiStatus& status) {
         meterTrend.update(status.meterHistory, status.meterTrendTimeUs, quantity,
                           reference, relative, shown.peerRelative, shown.unit);
     meterTrend.visible(trend);
+}
+
+void createGeneratorPanel(lv_obj_t* screen) {
+    generatorPanel = instrumentContainer(screen, 0, 35, DisplayWidth, 171);
+    generatorRate = label(generatorPanel, 8, 0, 304, "");
+    lv_obj_set_style_text_font(generatorRate, ui::Elements::font(32), 0);
+    lv_obj_set_style_text_align(generatorRate, LV_TEXT_ALIGN_CENTER, 0);
+    generatorApplied = label(generatorPanel, 8, 40, 304, "", Muted);
+    lv_obj_set_style_text_align(generatorApplied, LV_TEXT_ALIGN_CENTER, 0);
+    auto* preview = generatorPreview.create(generatorPanel);
+    lv_obj_set_pos(preview, 12, 57);
+    lv_obj_set_size(preview, 296, 72);
+    auto* fields = generatorFields.create(generatorPanel);
+    lv_obj_set_pos(fields, 3, 134);
+    lv_obj_set_size(fields, 314, 35);
+    ElementStyle cardStyle;
+    cardStyle.color = Accent;
+    Theme theme;
+    theme.background = Background;
+    theme.foreground = Text;
+    theme.grid = Grid;
+    theme.muted = Muted;
+    theme.accent = Accent;
+    generatorFields.palette(theme, cardStyle);
+    lv_obj_move_foreground(menu);
+}
+
+void updateGeneratorPanel(const generator::Snapshot& snapshot) {
+    const uint32_t now = lv_tick_get();
+    if (!generatorRedraw && now - lastGeneratorDraw < 50) return;
+    lastGeneratorDraw = now;
+    generatorRedraw = false;
+    const auto& settings = snapshot.requested;
+    const bool arbitrary = settings.arbitrary();
+    generatorHasDuty = settings.shape == generator::Shape::Square;
+    generatorHasLevel = !arbitrary;
+    if ((generatorField == GeneratorField::Duty && !generatorHasDuty) ||
+        (generatorField == GeneratorField::Level && !generatorHasLevel)) generatorField = GeneratorField::Frequency;
+    const auto fault = generator::faultText(snapshot.fault);
+    labelText(statusLine, snapshot.status == DataStatus::HardwareError && fault != i18n::TextId::Count
+        ? i18n::tr(fault) : snapshot.status == DataStatus::Busy ? "Starting"
+        : snapshot.enabled ? "OUTPUT ON" : snapshot.status == DataStatus::NoData || snapshot.status == DataStatus::Ok
+        ? "OUTPUT OFF" : "Output unavailable");
+    const double setRate = arbitrary ? (snapshot.arbitraryPoints ? double(settings.arbitrarySamplesPerSecond) / snapshot.arbitraryPoints : 0)
+        : settings.frequencyHz.value();
+    char rate[30] = "--", actual[27] = "--", detail[72];
+    if (setRate > 0) plot::Format::quantity(setRate, "Hz", rate, sizeof rate, 5);
+    labelText(generatorRate, rate);
+    if (snapshot.applied.actualHz.valid() && snapshot.enabled)
+        plot::Format::quantity(snapshot.applied.actualHz.value(), "Hz", actual, sizeof actual, 5);
+    if (arbitrary && snapshot.arbitraryPoints)
+        std::snprintf(detail, sizeof(detail), "%u points  |  Applied %s", unsigned(snapshot.arbitraryPoints), actual);
+    else if (arbitrary) std::snprintf(detail, sizeof(detail), "Load an arbitrary waveform via SCPI");
+    else std::snprintf(detail, sizeof(detail), "Applied %s", actual);
+    labelText(generatorApplied, detail);
+
+    char tuning[24] = "--", duty[13] = "--", level[18] = "DAC codes";
+    plot::Format::quantity(arbitrary ? double(settings.arbitrarySamplesPerSecond) : settings.frequencyHz.value(),
+                           arbitrary ? "S/s" : "Hz", tuning, sizeof tuning, 4);
+    if (generatorHasDuty)
+        std::snprintf(duty, sizeof(duty), "%u.%u%%", settings.dutyPermille / 10U, settings.dutyPermille % 10U);
+    if (generatorHasLevel) {
+        const auto codes = generator::Levels::codes(settings);
+        std::snprintf(level, sizeof(level), "%u-%u", unsigned(codes.minimum), unsigned(codes.maximum));
+    }
+    const unsigned shape = unsigned(settings.shape);
+    generatorFields.item(0, i18n::TextId::Wave,
+                         shape < generator::ShapeCount ? generator::ShapeTexts[shape] : i18n::TextId::CardShapeInvalid);
+    generatorFields.item(1, arbitrary ? i18n::TextId::CounterSampleRate : i18n::TextId::Frequency, tuning);
+    generatorFields.item(2, "Duty", duty);
+    generatorFields.item(3, "DAC level", level);
+    generatorFields.select(1 + unsigned(generatorField));
+    generatorPreview.update(settings, GeneratorAccent, snapshot.arbitrarySamples,
+                            snapshot.arbitraryPoints, snapshot.arbitraryRevision);
+}
+
+UiAction generatorAction(uint16_t pressed) {
+    if (isPressed(pressed, Button::RunStop)) return UiAction::GeneratorOutputToggle;
+    if (isPressed(pressed, Button::Select)) return UiAction::GeneratorNextShape;
+    if (isPressed(pressed, Button::Move)) {
+        if (generatorField == GeneratorField::Frequency && generatorHasDuty) generatorField = GeneratorField::Duty;
+        else if (generatorField != GeneratorField::Level && generatorHasLevel) generatorField = GeneratorField::Level;
+        else generatorField = GeneratorField::Frequency;
+        generatorRedraw = true;
+    }
+    const bool down = isPressed(pressed, Button::Left);
+    if (!down && !isPressed(pressed, Button::Right)) return UiAction::None;
+    switch (generatorField) {
+    case GeneratorField::Duty: return down ? UiAction::GeneratorDutyDown : UiAction::GeneratorDutyUp;
+    case GeneratorField::Level: return down ? UiAction::GeneratorLevelDown : UiAction::GeneratorLevelUp;
+    default: return down ? UiAction::GeneratorFrequencyDown : UiAction::GeneratorFrequencyUp;
+    }
+}
+
+void showBodePoint(const UiStatus& status) {
+    char text[65];
+    if (!status.bodePoints || !status.bodeMeasured) {
+        std::snprintf(text, sizeof(text), "%s", status.bodeStatus);
+    } else {
+        const auto& point = status.bodePoints[status.bodeMeasured - 1];
+        char frequency[17] = "--", gain[12] = "--", phase[12] = "--";
+        plot::Format::quantity(point.frequencyHz, "Hz", frequency, sizeof frequency, 4);
+        if (point.valid()) Decimal::fixed(point.gainDb, 2, gain, sizeof gain);
+        if (point.phased()) Decimal::fixed(point.phaseDeg, 1, phase, sizeof phase);
+        std::snprintf(text, sizeof(text), "%u  |  %s  |  %s dB  |  %s°", status.bodeMeasured, frequency, gain, phase);
+    }
+    labelText(bodeLine, text);
 }
 
 const char* captureStatus(DataStatus status) {
@@ -397,6 +521,7 @@ UiAction scopeAction(uint16_t pressed) {
         visible(menu, true);
         return UiAction::None;
     }
+    if (generatorControls) return generatorAction(pressed);
     if (meterControls) {
         if (isPressed(pressed, Button::RunStop)) return UiAction::MeterHoldToggle;
         if (isPressed(pressed, Button::Select)) return UiAction::MeterRelativeToggle;
@@ -555,6 +680,8 @@ bool initializeUi(scope::SpectrumStorage& spectrum) {
     viewOptions.lockTrigger = false; // The viewport below is in actual record indices.
     viewOptions.showTrigger = false;
     frameLine = label(screen, 8, 172, 304, "", Muted);
+    bodeLine = label(screen, 8, 172, 304, "", Accent);
+    visible(bodeLine, false);
     decodeLine = label(screen, 8, 190, 304, "", Text);
     for (unsigned i = 0; i < 2; ++i) {
         measurementsLine[i] = label(screen, 8, 172 + int32_t(i) * 18, 304, "");
@@ -706,16 +833,24 @@ void showDecode(const char* summary) {
 void showUiStatus(const UiStatus& status) {
     if (!scopePlot) return;
     const bool meter = status.meter != nullptr;
+    if (status.generator && !generatorControls) generatorRedraw = true;
+    generatorControls = status.generator != nullptr;
+    if (generatorControls && !generatorPanel) createGeneratorPanel(lv_obj_get_parent(meterPanel));
+    if (generatorPanel) visible(generatorPanel, generatorControls);
     if (meter && !meterControls) meterRedraw = true;
     meterControls = meter;
     visible(meterPanel, meter);
     if (meter) updateMeterPanel(status);
+    else if (generatorControls) updateGeneratorPanel(*status.generator);
     else labelText(statusLine, status.held ? "HOLD" : captureStatus(status.acquisition));
-    const bool scope = status.instrument == nullptr && !meter;
+    const bool scope = status.instrument == nullptr && !meter && !generatorControls;
+    const bool bode = scope && status.bodeStatus;
+    visible(bodeLine, bode);
+    if (bode) showBodePoint(status);
     controlInScope = scope;
     fftVisible = status.fft;
     const bool showTrace = scope && (!status.fft || spectrumOverlay);
-    const bool showReadouts = showTrace && showMeasurements;
+    const bool showReadouts = showTrace && showMeasurements && !bode;
     const unsigned active = status.selectedChannel < 2 ? status.selectedChannel : 0;
     if (menuPage == MenuPage::Input && isVisible(menu)) {
         const auto inputs = acquisitionSettings();
@@ -729,12 +864,12 @@ void showUiStatus(const UiStatus& status) {
     }
     activeChannel = active;
     visible(scopePlot, scope);
-    visible(frameLine, scope && !showReadouts);
+    visible(frameLine, scope && !showReadouts && !bode);
     visible(decodeLine, scope && !showReadouts);
     for (auto* line : measurementsLine) visible(line, showReadouts);
     if (showReadouts) updateMeasurements(active);
-    visible(instrumentLine, !scope && !meter);
-    if (!scope && !meter) labelText(instrumentLine, status.reading);
+    visible(instrumentLine, !scope && !meter && !generatorControls);
+    if (!scope && !meter && !generatorControls) labelText(instrumentLine, status.reading);
     const bool known = scope && status.triggerLevelKnown;
     if (known && (!triggerKnown || shownTrigger != status.triggerLevel)) {
         shownTrigger = status.triggerLevel;
@@ -746,7 +881,10 @@ void showUiStatus(const UiStatus& status) {
     }
     triggerKnown = known;
     char unit[64];
-    if (!scope) std::snprintf(unit, sizeof(unit), "%s", status.instrument ? status.instrument : "Multimeter");
+    if (generatorControls) std::snprintf(unit, sizeof(unit), "Signal generator  |  %s",
+        status.generator->requested.arbitrary() ? "Repetition rate" : "Frequency");
+    else if (!scope) std::snprintf(unit, sizeof(unit), "%s", status.instrument ? status.instrument : "Multimeter");
+    else if (bode) std::snprintf(unit, sizeof(unit), "Bode sweep  |  %s", status.bodeStatus);
     else if (control == Control::View) std::snprintf(unit, sizeof(unit), "View  |  Left/Right pan  |  Up/Down zoom");
     else if (control == Control::Cursor)
         std::snprintf(unit, sizeof(unit), "Cursor %c  |  SELECT changes cursor  |  Arrows move", secondCursor ? 'B' : 'A');
@@ -760,7 +898,8 @@ void showUiStatus(const UiStatus& status) {
         std::snprintf(unit, sizeof(unit), "CH%u selected  |  ADC codes  |  %s", active + 1, status.decoder);
     else std::snprintf(unit, sizeof(unit), "CH%u selected  |  ADC codes", active + 1);
     labelText(unitLine, unit);
-    labelText(storageLine, meter ? "RUN/STOP HOLD   SELECT REL   MOVE TREND" : status.detail ? status.detail : status.storage);
+    labelText(storageLine, generatorControls ? "RUN/STOP OUTPUT   SELECT WAVE   MOVE FIELD"
+        : meter ? "RUN/STOP HOLD   SELECT REL   MOVE TREND" : status.detail ? status.detail : status.storage);
     labelText(radioLine, status.wireless);
 }
 

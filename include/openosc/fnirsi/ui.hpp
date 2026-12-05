@@ -9,6 +9,8 @@ class RelativeReading;
 class Statistics;
 struct Result;
 }
+namespace openosc::generator { struct Snapshot; }
+namespace openosc::scope { struct BodePoint; }
 
 namespace openosc::fnirsi {
 
@@ -19,6 +21,10 @@ enum class UiAction : uint8_t {
     RefreshScope, TriggerLevelUp, TriggerLevelDown,
     RangeDown, RangeUp, ToggleCoupling, NextTriggerMode, NextTriggerSlope,
     MeterHoldToggle, MeterRelativeToggle, MeterStatsReset, MeterNextHoldMode,
+    GeneratorOutputToggle, GeneratorNextShape,
+    GeneratorFrequencyDown, GeneratorFrequencyUp, GeneratorDutyDown, GeneratorDutyUp,
+    GeneratorLevelDown, GeneratorLevelUp,
+    BodeToggle,
 };
 
 struct UiStatus {
@@ -41,6 +47,10 @@ struct UiStatus {
     const char* meterHoldMode = nullptr;
     uint64_t meterTrendTimeUs = 0;
     bool meterHeld = false;
+    const generator::Snapshot* generator = nullptr;
+    const scope::BodePoint* bodePoints = nullptr;
+    unsigned bodeMeasured = 0;
+    const char* bodeStatus = nullptr;
 };
 
 // Call after initializeDisplay().

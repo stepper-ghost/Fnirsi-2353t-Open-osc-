@@ -87,6 +87,10 @@ struct LevelText {
     // label 2.5V", "Custom DAC 123-2048"); ZT706S: the module's nominal amplitude.
     static void describe(const Settings &s, char *output, size_t capacity) {
         if (s.arbitrary()) { i18n::copy(output, capacity, Capabilities::ArbitraryLevelDetail); return; }
+#if defined(OPENOSC_FNIRSI_2C53T)
+        const auto range = Levels::codes(s);
+        std::snprintf(output, capacity, "DAC %u-%u counts", unsigned(range.minimum), unsigned(range.maximum));
+#else
         char volts[16];
         if (!Capabilities::Levels) {
             std::snprintf(volts, sizeof volts, "%u.%u", s.amplitudeMillivolts / 1000, s.amplitudeMillivolts % 1000 / 100);
@@ -99,6 +103,7 @@ struct LevelText {
         if (!caption) i18n::format<i18n::TextId::LevelCustomRange>(output, capacity, low, high);
         else if (Levels::pwm(s)) i18n::format<i18n::TextId::LevelPwmLabel>(output, capacity, caption);
         else i18n::format<i18n::TextId::LevelDacLabel>(output, capacity, low, high, caption);
+#endif
     }
 };
 } // namespace openosc::generator
