@@ -1,5 +1,6 @@
 #include "openosc/fnirsi/ui.hpp"
 #include "openosc/fnirsi/board.hpp"
+#include "openosc/fnirsi/scope_tools.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -10,6 +11,8 @@ namespace openosc::fnirsi {
 namespace {
 
 constexpr unsigned DrawRows = 10;
+constexpr int32_t ChartX = 42;
+constexpr int32_t ChartY = 44;
 constexpr int32_t ChartWidth = 270;
 constexpr int32_t ChartHeight = 125;
 // Keep the LVGL chart below its crowded-mode threshold. In crowded mode LVGL
@@ -31,6 +34,7 @@ struct MenuEntry { const char* label; UiAction action; };
 constexpr MenuEntry MenuItems[] = {
     {"FFT", UiAction::ToggleFft},
     {"Protocol decoder", UiAction::NextDecoder},
+    {"Capture measurements", UiAction::RefreshScope},
     {"Store capture", UiAction::SaveCapture},
     {"Wi-Fi access point", UiAction::ToggleWifi},
     {"Bluetooth", UiAction::ToggleBle},
@@ -52,6 +56,8 @@ lv_obj_t* axisLower;
 lv_obj_t* frameLine;
 lv_obj_t* spectrumLine;
 lv_obj_t* decodeLine;
+lv_obj_t* measurementsLine[2];
+lv_obj_t* triggerMarker;
 lv_obj_t* storageLine;
 lv_obj_t* radioLine;
 lv_obj_t* instrumentLine;
@@ -66,6 +72,16 @@ uint32_t powerPressedAt;
 bool inputInitialized;
 bool powerDown;
 int32_t spectrumLimit;
+enum class Control { Timebase, View, Trigger };
+Control control;
+bool controlInScope = true;
+bool fftVisible;
+bool showMeasurements;
+bool triggerVisible;
+uint32_t shownSamples;
+ScopeViewport viewport;
+ScopeMeasurements measurements[2];
+ScopeVoltageMeasurements voltageReadouts[2];
 
 void flush(lv_display_t* display, const lv_area_t* area, uint8_t* pixels) {
     const auto width = static_cast<unsigned>(lv_area_get_width(area));
@@ -103,7 +119,7 @@ lv_obj_t* label(lv_obj_t* parent, int32_t x, int32_t y, int32_t width,
 
 lv_obj_t* chart(lv_obj_t* screen) {
     lv_obj_t* widget = lv_chart_create(screen);
-    lv_obj_set_pos(widget, 42, 44);
+    lv_obj_set_pos(widget, ChartX, ChartY);
     lv_obj_set_size(widget, ChartWidth, ChartHeight);
     lv_obj_set_style_bg_color(widget, lv_color_hex(PlotBackground), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(widget, LV_OPA_COVER, LV_PART_MAIN);
@@ -152,7 +168,9 @@ UiAction menuAction(uint16_t pressed) {
         showMenuSelection();
     } else if (isPressed(pressed, Button::Select) || isPressed(pressed, Button::Right)) {
         visible(menu, false);
-        return MenuItems[menuIndex].action;
+        const auto action = MenuItems[menuIndex].action;
+        if (action == UiAction::RefreshScope) showMeasurements = !showMeasurements;
+        return action;
     }
     return UiAction::None;
 }
@@ -163,6 +181,34 @@ UiAction scopeAction(uint16_t pressed) {
         return UiAction::None;
     }
     if (isPressed(pressed, Button::RunStop)) return UiAction::ToggleHold;
+    if (controlInScope && !fftVisible) {
+        if (isPressed(pressed, Button::Auto)) {
+            viewport.fit();
+            control = Control::Timebase;
+            return UiAction::RefreshScope;
+        }
+        if (isPressed(pressed, Button::Move)) {
+            control = control == Control::View ? Control::Timebase : Control::View;
+            return UiAction::None;
+        }
+        if (isPressed(pressed, Button::Trigger)) {
+            control = control == Control::Trigger ? Control::Timebase : Control::Trigger;
+            return UiAction::None;
+        }
+        if (control == Control::View) {
+            if (isPressed(pressed, Button::Left) || isPressed(pressed, Button::Right)) {
+                viewport.pan(shownSamples, isPressed(pressed, Button::Right));
+                return UiAction::RefreshScope;
+            }
+            if (isPressed(pressed, Button::Up) || isPressed(pressed, Button::Down)) {
+                viewport.zoom(shownSamples, isPressed(pressed, Button::Up));
+                return UiAction::RefreshScope;
+            }
+        } else if (control == Control::Trigger) {
+            if (isPressed(pressed, Button::Up)) return UiAction::TriggerLevelUp;
+            if (isPressed(pressed, Button::Down)) return UiAction::TriggerLevelDown;
+        }
+    }
     if (isPressed(pressed, Button::Left)) return UiAction::TimebaseSlower;
     if (isPressed(pressed, Button::Right)) return UiAction::TimebaseFaster;
     if (isPressed(pressed, Button::Ch1)) return UiAction::SelectCh1;
@@ -178,6 +224,54 @@ void formatHertz(char* output, size_t capacity, double hz) {
     const double tenths = hz >= 0 ? std::min(hz * 10 + 0.5, 4294967295.0) : 0;
     const auto tenth = static_cast<unsigned long>(tenths);
     std::snprintf(output, capacity, "%lu.%lu Hz", tenth / 10, tenth % 10);
+}
+
+void formatCode(char* output, size_t capacity, double code) {
+    const auto tenths = static_cast<unsigned>(std::abs(code) * 10 + 0.5);
+    std::snprintf(output, capacity, "%s%u.%u", code < 0 && tenths ? "-" : "", tenths / 10, tenths % 10);
+}
+
+void formatVoltage(char* output, size_t capacity, double volts) {
+    const double millivolts = std::abs(volts) * 1000 + 0.5;
+    if (millivolts >= 100000000) {
+        std::snprintf(output, capacity, "#");
+        return;
+    }
+    const auto magnitude = static_cast<unsigned long>(millivolts);
+    std::snprintf(output, capacity, "%s%lu.%03lu", volts < 0 && magnitude ? "-" : "",
+                  magnitude / 1000, magnitude % 1000);
+}
+
+void updateMeasurements(unsigned channel) {
+    const auto& data = measurements[channel];
+    if (!data.samples) {
+        labelText(measurementsLine[0], "Measurements waiting for capture");
+        labelText(measurementsLine[1], "");
+        return;
+    }
+    char text[64];
+    const auto& volts = voltageReadouts[channel];
+    if (volts.valid) {
+        char low[12], high[12], pp[12], mean[12], rms[12];
+        formatVoltage(low, sizeof(low), volts.minimum);
+        formatVoltage(high, sizeof(high), volts.maximum);
+        formatVoltage(pp, sizeof(pp), volts.peakToPeak());
+        std::snprintf(text, sizeof(text), "CH%u  Min %s  Max %s  P-P %s V", channel + 1, low, high, pp);
+        labelText(measurementsLine[0], text);
+        formatVoltage(mean, sizeof(mean), volts.mean);
+        formatVoltage(rms, sizeof(rms), volts.rms);
+        std::snprintf(text, sizeof(text), "Mean %s  RMS %s V (user cal)", mean, rms);
+        labelText(measurementsLine[1], text);
+        return;
+    }
+    std::snprintf(text, sizeof(text), "CH%u  Min %d  Max %d  P-P %u", channel + 1,
+                  int(data.minimum), int(data.maximum), unsigned(data.peakToPeak()));
+    labelText(measurementsLine[0], text);
+    char mean[12], rms[12];
+    formatCode(mean, sizeof(mean), data.mean);
+    formatCode(rms, sizeof(rms), data.rms);
+    std::snprintf(text, sizeof(text), "Mean %s  RMS %s ADC codes", mean, rms);
+    labelText(measurementsLine[1], text);
 }
 
 } // namespace
@@ -212,10 +306,21 @@ bool initializeUi() {
     spectrumPlot = chart(screen);
     spectrumSeries = lv_chart_add_series(spectrumPlot, lv_color_hex(Accent), LV_CHART_AXIS_PRIMARY_Y);
     visible(spectrumPlot, false);
+    triggerMarker = lv_obj_create(screen);
+    lv_obj_remove_style_all(triggerMarker);
+    lv_obj_set_size(triggerMarker, 1, ChartHeight - 2);
+    lv_obj_set_clickable(triggerMarker, false);
+    lv_obj_set_style_bg_color(triggerMarker, lv_color_hex(Accent), 0);
+    lv_obj_set_style_bg_opa(triggerMarker, LV_OPA_80, 0);
+    visible(triggerMarker, false);
     frameLine = label(screen, 8, 172, 304, "", Muted);
     spectrumLine = label(screen, 8, 172, 304, "", Muted);
     visible(spectrumLine, false);
     decodeLine = label(screen, 8, 190, 304, "", Text);
+    for (unsigned i = 0; i < 2; ++i) {
+        measurementsLine[i] = label(screen, 8, 172 + int32_t(i) * 18, 304, "");
+        visible(measurementsLine[i], false);
+    }
     storageLine = label(screen, 8, 208, 304, "", Muted);
     radioLine = label(screen, 8, 224, 304, "", Muted);
     instrumentLine = label(screen, 8, 92, 304, "", Text);
@@ -233,8 +338,8 @@ bool initializeUi() {
     lv_obj_set_style_border_width(menu, 1, 0);
     label(menu, 10, 7, 210, "Options", Accent);
     for (unsigned i = 0; i < MenuSize; ++i)
-        menuRows[i] = label(menu, 10, 29 + static_cast<int32_t>(i) * 21, 214, MenuItems[i].label);
-    label(menu, 10, 178, 215, "SELECT  Apply     MENU  Back", Muted);
+        menuRows[i] = label(menu, 10, 27 + static_cast<int32_t>(i) * 18, 214, MenuItems[i].label);
+    label(menu, 10, 176, 215, "SELECT  Apply     MENU  Back", Muted);
     showMenuSelection();
     visible(menu, false);
     return true;
@@ -275,19 +380,25 @@ UiAction serviceUi(uint32_t now) {
 void showFrame(const scope::FrameView& frame) {
     if (!scopePlot || !frame.valid()) return;
     const auto& meta = frame.metadata();
-    const unsigned count = std::min<unsigned>(meta.samples, PlotBuckets);
-    lv_chart_set_point_count(scopePlot, count);
+    shownSamples = meta.samples;
+    const auto window = viewport.window(shownSamples);
+    const unsigned count = std::min<unsigned>(window.count, PlotBuckets);
+    lv_chart_set_point_count(scopePlot, std::max(count, 2U));
     for (unsigned i = 0; i < 2; ++i) {
         const auto channel = static_cast<scope::Channel>(i);
+        if (showMeasurements) {
+            measurements[i] = readScopeMeasurements(frame, channel);
+            voltageReadouts[i] = scopeVoltages(measurements[i], meta.channels[i]);
+        }
         lv_chart_hide_series(scopePlot, scopeSeries[i][0], !meta.channels[i].enabled);
-        lv_chart_hide_series(scopePlot, scopeSeries[i][1], !meta.channels[i].enabled || count == meta.samples);
+        lv_chart_hide_series(scopePlot, scopeSeries[i][1], !meta.channels[i].enabled || count == window.count);
         if (!meta.channels[i].enabled) continue;
         auto* lower = lv_chart_get_series_y_array(scopePlot, scopeSeries[i][0]);
         auto* upper = lv_chart_get_series_y_array(scopePlot, scopeSeries[i][1]);
-        auto cursor = frame.cursor(channel);
+        auto cursor = frame.cursor(channel, window.first);
         uint32_t first = 0;
         for (unsigned bucket = 0; bucket < count; ++bucket) {
-            const uint32_t end = (bucket + 1U) * meta.samples / count;
+            const uint32_t end = (bucket + 1U) * window.count / count;
             int16_t minimum = INT16_MAX;
             int16_t maximum = INT16_MIN;
             const uint32_t read = cursor.run(end - first, [&](int16_t code) {
@@ -298,11 +409,23 @@ void showFrame(const scope::FrameView& frame) {
             upper[bucket] = read ? maximum : LV_CHART_POINT_NONE;
             first = end;
         }
+        if (count == 1) lower[1] = LV_CHART_POINT_NONE;
     }
     lv_chart_refresh(scopePlot);
+    triggerVisible = meta.triggered && window.contains(meta.triggerIndex);
+    if (triggerVisible) {
+        const int32_t x = ChartX + 1 + int32_t((meta.triggerIndex - window.first) * (ChartWidth - 3)
+                                             / std::max(uint32_t(1), window.count - 1));
+        lv_obj_set_pos(triggerMarker, x, ChartY + 1);
+    }
 
     char text[64];
-    if (meta.timingVerified && meta.samplesPerSecond.valid()) {
+    if (viewport.magnification() > 1) {
+        std::snprintf(text, sizeof(text), "%ux  |  points %lu-%lu of %lu", viewport.magnification(),
+                      static_cast<unsigned long>(window.first + 1),
+                      static_cast<unsigned long>(window.first + window.count),
+                      static_cast<unsigned long>(shownSamples));
+    } else if (meta.timingVerified && meta.samplesPerSecond.valid()) {
         char rate[30];
         formatHertz(rate, sizeof(rate), meta.samplesPerSecond.value());
         std::snprintf(text, sizeof(text), "%lu points  |  %s sample rate",
@@ -370,6 +493,10 @@ void clearUiRecord() {
     labelText(frameLine, "");
     labelText(spectrumLine, "FFT waiting for a valid capture");
     labelText(decodeLine, "");
+    for (auto& value : measurements) value = {};
+    for (auto& value : voltageReadouts) value = {};
+    triggerVisible = false;
+    shownSamples = 0;
     spectrumLimit = 0;
 }
 
@@ -381,11 +508,19 @@ void showUiStatus(const UiStatus& status) {
     if (!scopePlot) return;
     labelText(statusLine, status.held ? "HOLD" : captureStatus(status.acquisition));
     const bool scope = status.instrument == nullptr;
+    controlInScope = scope;
+    fftVisible = status.fft;
+    const bool showTrace = scope && !status.fft;
+    const bool showReadouts = showTrace && showMeasurements;
+    const unsigned active = status.selectedChannel < 2 ? status.selectedChannel : 0;
     visible(scopePlot, scope && !status.fft);
     visible(spectrumPlot, scope && status.fft);
-    visible(frameLine, scope && !status.fft);
+    visible(triggerMarker, showTrace && triggerVisible);
+    visible(frameLine, showTrace && !showReadouts);
     visible(spectrumLine, scope && status.fft);
-    visible(decodeLine, scope);
+    visible(decodeLine, scope && !showReadouts);
+    for (auto* line : measurementsLine) visible(line, showReadouts);
+    if (showReadouts) updateMeasurements(active);
     visible(axisUpper, scope);
     visible(axisCenter, scope);
     visible(axisLower, scope);
@@ -404,12 +539,16 @@ void showUiStatus(const UiStatus& status) {
     }
     labelText(axisLower, status.fft ? "0" : "-128");
     char unit[64];
-    const char* units = !scope ? status.instrument :
-        status.fft ? "FFT amplitude (ADC codes)" : "Signed ADC codes  |  CH1  CH2";
-    if (scope && status.decoder && *status.decoder)
-        std::snprintf(unit, sizeof(unit), "%s  |  %s", units, status.decoder);
-    else
-        std::snprintf(unit, sizeof(unit), "%s", units);
+    if (!scope) std::snprintf(unit, sizeof(unit), "%s", status.instrument);
+    else if (status.fft) std::snprintf(unit, sizeof(unit), "CH%u FFT amplitude (ADC codes)", active + 1);
+    else if (control == Control::View) std::snprintf(unit, sizeof(unit), "View  |  Left/Right pan  |  Up/Down zoom");
+    else if (control == Control::Trigger && status.triggerLevelKnown)
+        std::snprintf(unit, sizeof(unit), "CH1 trigger %d ADC codes  |  Up/Down", int(status.triggerLevel));
+    else if (control == Control::Trigger)
+        std::snprintf(unit, sizeof(unit), "CH1 trigger  |  Up/Down adjusts level");
+    else if (status.decoder && *status.decoder)
+        std::snprintf(unit, sizeof(unit), "CH%u selected  |  ADC codes  |  %s", active + 1, status.decoder);
+    else std::snprintf(unit, sizeof(unit), "CH%u selected  |  ADC codes", active + 1);
     labelText(unitLine, unit);
     labelText(storageLine, status.detail ? status.detail : status.storage);
     labelText(radioLine, status.wireless);

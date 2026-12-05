@@ -220,6 +220,7 @@ uint32_t nextFreeRun = 0;
 uint8_t raw[2][AcquisitionSamples];
 uint16_t converted[AcquisitionSamples];
 scope::FrameMetadata metadata;
+ScopeCalibration userCalibration[2];
 
 void captureSettledAfter(uint32_t now) {
     metadata.samples = 0; // A frame from the previous front-end state cannot be returned.
@@ -339,6 +340,31 @@ DataStatus setAcquisitionTriggerLevel(int16_t signedCode) {
     return DataStatus::Ok;
 }
 
+int16_t acquisitionTriggerLevel() {
+    return int16_t(triggerThreshold) - 128;
+}
+
+DataStatus setAcquisitionCalibration(scope::Channel channel, ScopeCalibrationPoint first, ScopeCalibrationPoint second) {
+    const unsigned index = unsigned(channel);
+    if (index >= 2) return DataStatus::InvalidArgument;
+    const auto calibration = ScopeCalibration::fromPoints(first, second);
+    if (!calibration.valid()) return DataStatus::InvalidArgument;
+    userCalibration[index] = calibration;
+    return DataStatus::Ok;
+}
+
+DataStatus clearAcquisitionCalibration(scope::Channel channel) {
+    const unsigned index = unsigned(channel);
+    if (index >= 2) return DataStatus::InvalidArgument;
+    userCalibration[index] = {};
+    return DataStatus::Ok;
+}
+
+ScopeCalibration acquisitionCalibration(scope::Channel channel) {
+    const unsigned index = unsigned(channel);
+    return index < 2 ? userCalibration[index] : ScopeCalibration{};
+}
+
 DataStatus serviceAcquisition(uint32_t now) {
     if (initialization != DataStatus::Ok) return initialization;
     if (int32_t(now - nextPoll) < 0) return DataStatus::Busy;
@@ -369,6 +395,14 @@ DataStatus serviceAcquisition(uint32_t now) {
     next.ring = AcquisitionSamples;
     next.layout = scope::Layout::Linear;
     next.correctParallelAdcGlitches = false;
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto& calibration = userCalibration[i];
+        if (!calibration.valid()) continue;
+        auto& channel = next.channels[i];
+        channel.calibrated = true;
+        channel.voltsPerCode = calibration.voltsPerCode;
+        channel.zeroCode = calibration.zeroCode;
+    }
     const bool ordered = handover && (findRotation(raw[0], next.origin) || findRotation(raw[1], next.origin));
     if (ordered) {
         // EXP-53 found the crossing within 24 points of the middle of the

@@ -9,6 +9,7 @@ enum class UiAction : uint8_t {
     None, ToggleHold, TimebaseSlower, TimebaseFaster, SelectCh1, SelectCh2,
     ToggleFft, NextDecoder, SaveCapture, ToggleWifi, ToggleBle, PowerOff,
     ToggleMeter, ToggleGenerator,
+    RefreshScope, TriggerLevelUp, TriggerLevelDown,
 };
 
 struct UiStatus {
@@ -21,6 +22,9 @@ struct UiStatus {
     const char* detail = nullptr;
     const char* instrument = nullptr;
     const char* reading = nullptr;
+    unsigned selectedChannel = 0;
+    int16_t triggerLevel = 0;
+    bool triggerLevelKnown = false;
 };
 
 // Call after initializeDisplay().
