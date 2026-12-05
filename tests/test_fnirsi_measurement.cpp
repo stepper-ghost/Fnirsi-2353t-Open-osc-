@@ -19,15 +19,25 @@ int main(int argc, char **argv) {
     using namespace openosc;
     using namespace openosc::fnirsi;
 
-    assert(!acquisitionRate(0x0c).valid());
-    assert(!acquisitionRate(0x15).valid());
-    assert(acquisitionRate(DefaultTimebase).value() == 12490);
-    for (uint8_t code = 0x0e; code <= 0x14; ++code)
+    assert(!acquisitionRate(LastAcquisitionTimebase + 1).valid());
+    assert(!acquisitionRate(UINT8_MAX).valid());
+    for (uint8_t code = FirstAcquisitionTimebase; code <= 0x04; ++code)
+        assert(acquisitionRate(code).value() == 125'000'000);
+    assert(acquisitionRate(0x05).value() == 50'000'000);
+    assert(acquisitionRate(0x06).value() == 25'000'000);
+    assert(acquisitionRate(0x0a).value() == 1'250'000);
+    assert(acquisitionRate(0x0b).value() == 500'000);
+    assert(acquisitionRate(0x0c).value() == 250'000);
+    assert(acquisitionRate(0x0d).value() == 125'000);
+    assert(acquisitionRate(DefaultTimebase).value() == 12'500);
+    assert(acquisitionRate(LastAcquisitionTimebase).value() == 500);
+    for (uint8_t code = 0x05; code <= LastAcquisitionTimebase; ++code)
         assert(acquisitionRate(code).value() < acquisitionRate(code - 1).value());
     assert(initializeAcquisition() == DataStatus::NoData);
     assert(serviceAcquisition(0) == DataStatus::NoData);
     assert(!acquisitionFrame().valid());
-    assert(setAcquisitionTimebase(0) == DataStatus::Unsupported);
+    assert(setAcquisitionTimebase(FirstAcquisitionTimebase) == DataStatus::NoData);
+    assert(setAcquisitionTimebase(LastAcquisitionTimebase + 1) == DataStatus::Unsupported);
     assert(setAcquisitionTriggerLevel(128) == DataStatus::InvalidArgument);
     assert(armAcquisition() == DataStatus::NoData && !acquisitionSingleComplete());
 

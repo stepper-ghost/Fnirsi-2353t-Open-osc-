@@ -28,6 +28,7 @@ constexpr unsigned Exint0Irq = 6;
 
 constexpr unsigned FpgaCs = 6, FpgaClock = 3, FpgaMiso = 4, FpgaMosi = 5;
 constexpr unsigned BitstreamBytes = 115638;
+constexpr uint8_t BothChannels = 3;
 constexpr unsigned RangeCount = LastAcquisitionRange - FirstAcquisitionRange + 1;
 constexpr uint32_t SpiMasterMode3 = (1u << 9) | (1u << 8) | (1u << 6) | 7u;
 constexpr uint32_t SpiArmDivider = 7u << 3; // APB1 / 256, capture uses APB1 / 2.
@@ -280,11 +281,19 @@ DataStatus changeReference(scope::Channel channel, AcquisitionReference requeste
 }
 
 Rational acquisitionRate(uint8_t code) {
-    // OpenScope EXP-17/18 measurements in tenths of a sample per second;
-    // include provisional code 0x0d for display but never mark its timing verified.
-    constexpr uint32_t tenths[] = {1236627, 499301, 249791, 124900, 49908, 24949, 12504, 5002};
-    if (code < 0x0d || code > 0x14) return {};
-    return {tenths[code - 0x0d], 10};
+    // OpenScope EXP-74 (PR #75) measured the stock ladder with a crystal-locked
+    // source. Issue #84 confirms the fast codes on a second unit in Normal.
+    // Our fixed two-channel mask keeps 0x00–0x04 at 125 MS/s per channel.
+    constexpr uint32_t SamplesPerSecond[] = {
+        125'000'000, 125'000'000, 125'000'000, 125'000'000, 125'000'000,
+        50'000'000, 25'000'000, 12'500'000, 5'000'000, 2'500'000,
+        1'250'000, 500'000, 250'000, 125'000, 50'000, 25'000,
+        12'500, 5'000, 2'500, 1'250, 500,
+    };
+    static_assert(sizeof(SamplesPerSecond) / sizeof(*SamplesPerSecond)
+                  == LastAcquisitionTimebase - FirstAcquisitionTimebase + 1U);
+    if (code > LastAcquisitionTimebase) return {};
+    return {SamplesPerSecond[code - FirstAcquisitionTimebase], 1};
 }
 
 bool AcquisitionSettings::valid() const {
@@ -353,7 +362,7 @@ DataStatus initializeAcquisition() {
     pinMode(GpioB, FpgaMosi, 9);
     delay(600);
     constexpr uint8_t bootThreshold = uint8_t(AcquisitionSettings{}.triggerLevel + 128);
-    constexpr uint8_t arm[][2] = {{0x01, 0x08}, {0x02, 0x03}, {0x06, 0}, {0x07, 0}, {0x08, bootThreshold}};
+    constexpr uint8_t arm[][2] = {{0x01, 0x08}, {0x02, BothChannels}, {0x06, 0}, {0x07, 0}, {0x08, bootThreshold}};
     for (const auto &command : arm) {
         if (!runtimeRegister(command[0], command[1])) return initialization;
         delay(2);
@@ -444,10 +453,9 @@ int16_t acquisitionTriggerLevel() {
 FactoryScopeTrim factoryAcquisitionTrim(scope::Channel channel) {
     const unsigned c = unsigned(channel);
     if (c >= 2) return {};
-    // All supported stock timebase codes are >= 5 and therefore use bank 0.
     const auto *page = reinterpret_cast<const uint8_t *>(FactoryScopeCalibration::Address);
     return FactoryScopeCalibration::trim(page, FactoryScopeCalibration::Bytes, channel,
-                                         FactoryScopeCalibration::bank(applied.timebase, 0), applied.range[c]);
+        FactoryScopeCalibration::bank(applied.timebase, BothChannels), applied.range[c]);
 }
 
 bool acquisitionReference(scope::Channel channel, AcquisitionReference &reference) {
@@ -493,11 +501,18 @@ DataStatus serviceAcquisition(uint32_t now) {
     nextPoll = now + PollMs;
     reg(Exint + 0x14) = bit(0);
     uint8_t markers[2];
-    if (!readChannel(0x04, raw[0], markers[0]) || !readChannel(0x05, raw[1], markers[1]))
+    if (!readChannel(0x04, raw[0], markers[0])) return DataStatus::HardwareError;
+    const bool firstHandover = (reg(Exint + 0x14) & bit(0)) != 0;
+    if (!readChannel(0x05, raw[1], markers[1]))
         return DataStatus::HardwareError;
     const bool handover = (reg(Exint + 0x14) & bit(0)) != 0;
     reg(Exint + 0x14) = bit(0);
     reg(NvicClearPending) = bit(Exint0Irq);
+    // A handover during CH2 follows CH1's rolling read. Fetch both channels
+    // again within EXP-53's measured hold window to avoid a mixed-epoch pair.
+    if (handover && !firstHandover &&
+        (!readChannel(0x04, raw[0], markers[0]) || !readChannel(0x05, raw[1], markers[1])))
+        return DataStatus::HardwareError;
     const bool marked = markers[0] == 0x80 || markers[1] == 0x80;
     if (!marked && !varied(raw[0]) && !varied(raw[1])) return DataStatus::NoData;
     const Rational rate = acquisitionRate(applied.timebase);
@@ -539,9 +554,11 @@ DataStatus serviceAcquisition(uint32_t now) {
             next.triggerEdge = {applied.triggerLevel, scope::Channel::Ch1, alignment.rising, true};
         }
     }
-    next.timingVerified = next.triggered && applied.timebase != 0x0d;
     if (next.triggered && applied.triggerSlope != AcquisitionSlope::Either
         && next.triggerEdge.rising != (applied.triggerSlope == AcquisitionSlope::Rising)) next.clearTrigger();
+    // A published Auto roll may mix capture epochs on the two channels (#84).
+    // Only the held, aligned pair gets the measured time scale.
+    next.timingVerified = next.triggered;
     if (!automatic && !next.triggered) return DataStatus::Busy;
 
     // FPGA bytes use offset binary. OpenOSC record words use signed ADC codes.

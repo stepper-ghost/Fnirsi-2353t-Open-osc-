@@ -7,6 +7,7 @@
 
 namespace openosc::fnirsi {
 inline constexpr uint8_t DefaultTimebase = 0x10;
+inline constexpr uint8_t FirstAcquisitionTimebase = 0x00, LastAcquisitionTimebase = 0x14;
 inline constexpr uint8_t FirstAcquisitionRange = 4, LastAcquisitionRange = 9;
 
 enum class AcquisitionSlope : uint8_t { Either, Rising, Falling };
