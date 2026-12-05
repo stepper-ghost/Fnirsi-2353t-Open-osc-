@@ -36,7 +36,7 @@ jobs:
             case "$test" in
               spi_protocol) src="" ;;
               fnirsi_meter) src="src/fnirsi/meter_report.cpp" ;;
-              fnirsi_measurement) src="src/fnirsi/measurement.cpp src/acquisition/frame.cpp" ;;
+              fnirsi_measurement) src="src/fnirsi/measurement.cpp src/fnirsi/record_alignment.cpp src/acquisition/frame.cpp" ;;
             esac
             c++ -std=c++17 -Wall -Wextra -Werror -Iinclude tests/test_"$test".cpp $src -o "/tmp/$test"
             "/tmp/$test"

@@ -2,10 +2,10 @@
 
 #include "openosc/acquisition/analysis.hpp"
 #include "openosc/fnirsi/factory_scope_calibration.hpp"
+#include "openosc/fnirsi/record_alignment.hpp"
 #include "openosc/fnirsi/scope_calibration.hpp"
 
 namespace openosc::fnirsi {
-inline constexpr uint32_t AcquisitionSamples = 1024;
 inline constexpr uint8_t DefaultTimebase = 0x10;
 inline constexpr uint8_t FirstAcquisitionRange = 4, LastAcquisitionRange = 9;
 
@@ -22,6 +22,11 @@ struct AcquisitionSettings {
     bool valid() const;
 };
 
+struct AcquisitionReference {
+    uint16_t code = 0;
+    bool overridden = false;
+};
+
 Rational acquisitionRate(uint8_t code);
 DataStatus initializeAcquisition();
 DataStatus resumeAcquisition();
@@ -33,8 +38,14 @@ DataStatus setAcquisitionTimebase(uint8_t code);
 DataStatus setAcquisitionTriggerLevel(int16_t signedCode);
 int16_t acquisitionTriggerLevel();
 FactoryScopeTrim factoryAcquisitionTrim(scope::Channel channel);
+// Explicit DAC/PWM offset for DC coupling, keyed by channel and hardware range.
+// The setting lives in RAM and does not provide a voltage scale.
+bool acquisitionReference(scope::Channel channel, AcquisitionReference &reference);
+DataStatus setAcquisitionReferenceCode(scope::Channel channel, uint16_t code);
+DataStatus resetAcquisitionReference(scope::Channel channel);
 
-// User measurements for the current hardware range and coupling. Stored in RAM only.
+// User measurements for the current hardware range, coupling and offset code.
+// Stored in RAM only.
 // Already captured frames keep their previous metadata.
 DataStatus setAcquisitionCalibration(scope::Channel channel, ScopeCalibrationPoint first, ScopeCalibrationPoint second);
 DataStatus clearAcquisitionCalibration(scope::Channel channel);

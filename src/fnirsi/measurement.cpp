@@ -2,7 +2,6 @@
 #include "openosc/fnirsi/board.hpp"
 
 #include <algorithm>
-#include <cstdlib>
 
 #if defined(OPENOSC_FNIRSI_EMBED_FPGA)
 extern "C" const uint8_t openosc_fnirsi_fpga_start[];
@@ -29,10 +28,10 @@ constexpr unsigned Exint0Irq = 6;
 
 constexpr unsigned FpgaCs = 6, FpgaClock = 3, FpgaMiso = 4, FpgaMosi = 5;
 constexpr unsigned BitstreamBytes = 115638;
+constexpr unsigned RangeCount = LastAcquisitionRange - FirstAcquisitionRange + 1;
 constexpr uint32_t SpiMasterMode3 = (1u << 9) | (1u << 8) | (1u << 6) | 7u;
 constexpr uint32_t SpiArmDivider = 7u << 3; // APB1 / 256, capture uses APB1 / 2.
 constexpr uint32_t PollMs = 30; // Experiments 53–54.
-constexpr unsigned TriggerMidpoint = AcquisitionSamples / 2;
 #if defined(OPENOSC_FNIRSI_EMBED_FPGA)
 constexpr const uint8_t *Bitstream = openosc_fnirsi_fpga_start;
 constexpr bool HasBitstream = true;
@@ -116,7 +115,7 @@ bool runtimeRegister(uint8_t address, uint8_t value) {
     return success;
 }
 
-bool readChannel(uint8_t opcode, uint8_t (&samples)[AcquisitionSamples], uint8_t &marker) {
+bool readChannel(uint8_t opcode, AcquisitionChannel &samples, uint8_t &marker) {
     uint8_t ignored;
     select(true);
     // EXP-58 identified wire byte 2 as the previous block's final sample.
@@ -147,11 +146,36 @@ void configureTriggerReferences() {
     reg(Timer13) = bit(0);
 }
 
+// EXP-07/08 measured these startup reference codes on bench unit #1.
+// Range 5 keeps the later coldtrace settings tested in EXP-38.
+// These are starting operating points. Neither code sets a measured ADC zero.
+constexpr uint16_t DefaultReference[2][RangeCount] = {
+    {727, 2048, 2079, 2255, 2359, 2395},
+    {827, 2544, 2171, 2303, 2431, 2461},
+};
+AcquisitionReference userReference[2][RangeCount];
+
+AcquisitionReference activeReference(const AcquisitionSettings &settings, unsigned channel) {
+    const unsigned range = settings.range[channel] - FirstAcquisitionRange;
+    const auto custom = userReference[channel][range];
+    if (settings.coupling[channel] == scope::Coupling::Dc && custom.overridden) return custom;
+    return {DefaultReference[channel][range], false};
+}
+
+void writeReference(unsigned channel, uint16_t code) {
+    if (channel == 0) {
+        reg(Dac + 8) = code;
+        reg(Dac + 4) = bit(0);
+    } else {
+        reg(Timer13 + 0x34) = code;
+    }
+}
+
 void configureFrontend(const AcquisitionSettings &settings) {
     // Both stock range functions use this same four-bit ladder with their
     // respective channel's pins (OpenScope desk sweep 2026-08-15, section 4).
     constexpr uint8_t Relay[] = {0x07, 0x0a, 0x0e, 0x0c, 0x02, 0x06};
-    static_assert(sizeof Relay == LastAcquisitionRange - FirstAcquisitionRange + 1);
+    static_assert(sizeof Relay == RangeCount);
     const unsigned range1 = settings.range[0] - FirstAcquisitionRange;
     const unsigned range2 = settings.range[1] - FirstAcquisitionRange;
     const uint8_t first = Relay[range1];
@@ -170,14 +194,8 @@ void configureFrontend(const AcquisitionSettings &settings) {
     output(GpioD, 12, settings.coupling[0] == scope::Coupling::Dc);
     output(GpioD, 13, settings.coupling[1] == scope::Coupling::Dc);
 
-    // EXP-07/08 measured these startup reference codes on bench unit #1.
-    // Range 5 keeps the later coldtrace settings tested in EXP-38.
-    // These are starting operating points. Neither code sets a measured ADC zero.
-    constexpr uint16_t Ch1Reference[] = {727, 2048, 2079, 2255, 2359, 2395};
-    constexpr uint16_t Ch2Reference[] = {827, 2544, 2171, 2303, 2431, 2461};
-    reg(Dac + 8) = Ch1Reference[range1];
-    reg(Dac + 4) = bit(0);
-    reg(Timer13 + 0x34) = Ch2Reference[range2];
+    writeReference(0, activeReference(settings, 0).code);
+    writeReference(1, activeReference(settings, 1).code);
 }
 
 void configureHandover() {
@@ -195,33 +213,7 @@ void configureHandover() {
     reg(Exint) |= bit(0);
 }
 
-// EXP-53/54: a handover delivers a rotated ring. Only recognize an isolated
-// jump at least twice as large as other steps as a candidate rotation.
-bool findRotation(const uint8_t (&samples)[AcquisitionSamples], uint32_t &origin) {
-    auto jump = [&](unsigned point) {
-        return std::abs(int(samples[point]) - int(samples[(point + AcquisitionSamples - 1) % AcquisitionSamples]));
-    };
-    unsigned peak = 0;
-    int peakJump = jump(peak);
-    for (unsigned i = 1; i < AcquisitionSamples; ++i) {
-        const int difference = jump(i);
-        if (difference > peakJump) {
-            peak = i;
-            peakJump = difference;
-        }
-    }
-    int runnerUp = 0;
-    for (unsigned i = 0; i < AcquisitionSamples; ++i) {
-        const unsigned distance = (i + AcquisitionSamples - peak) % AcquisitionSamples;
-        if (distance > 2 && distance < AcquisitionSamples - 2)
-            runnerUp = std::max(runnerUp, jump(i));
-    }
-    if (peakJump < 6 || peakJump < 2 * runnerUp) return false;
-    origin = peak;
-    return true;
-}
-
-bool varied(const uint8_t (&samples)[AcquisitionSamples]) {
+bool varied(const AcquisitionChannel &samples) {
     return std::any_of(samples + 1, samples + AcquisitionSamples,
                        [&](uint8_t code) { return code != samples[0]; });
 }
@@ -232,25 +224,58 @@ bool hardwareSynchronized = false;
 bool singleComplete = false;
 uint32_t nextPoll = 0;
 uint32_t nextFreeRun = 0;
-uint8_t raw[2][AcquisitionSamples];
+AcquisitionChannel raw[2];
 uint16_t converted[AcquisitionSamples];
 scope::FrameMetadata metadata;
-ScopeCalibration userCalibration[2][LastAcquisitionRange - FirstAcquisitionRange + 1][2];
+struct UserCalibration {
+    ScopeCalibration value;
+    uint16_t reference = 0;
+};
+UserCalibration userCalibration[2][RangeCount][2];
 
-ScopeCalibration &activeCalibration(unsigned channel) {
+UserCalibration &calibrationSlot(unsigned channel) {
     return userCalibration[channel][applied.range[channel] - FirstAcquisitionRange][unsigned(applied.coupling[channel])];
+}
+
+ScopeCalibration activeCalibration(unsigned channel) {
+    const auto &slot = calibrationSlot(channel);
+    return slot.reference == activeReference(applied, channel).code ? slot.value : ScopeCalibration{};
 }
 
 uint32_t recordFillMs(Rational rate) {
     return uint32_t((uint64_t(AcquisitionSamples) * 1000 * rate.denominator + rate.numerator - 1) / rate.numerator);
 }
 
-void captureSettledAfter(uint32_t now, bool relays = false) {
+void captureSettledAfter(uint32_t now, bool frontend = false) {
     metadata.samples = 0; // A frame from the previous front-end state cannot be returned.
     const uint32_t fill = recordFillMs(acquisitionRate(applied.timebase));
-    nextPoll = now + fill + (relays ? 100 : PollMs);
+    nextPoll = now + fill + (frontend ? 100 : PollMs);
     nextFreeRun = nextPoll;
     singleComplete = false;
+}
+
+DataStatus changeReference(scope::Channel channel, AcquisitionReference requested) {
+    const unsigned c = unsigned(channel);
+    if (c >= 2 || requested.code > 4095) return DataStatus::InvalidArgument;
+    if (applied.coupling[c] != scope::Coupling::Dc) return DataStatus::Unsupported;
+    if (initialization != DataStatus::Ok) return initialization;
+    if (!hardwareSynchronized) return DataStatus::HardwareError;
+
+    const unsigned range = applied.range[c] - FirstAcquisitionRange;
+    const auto previous = activeReference(applied, c);
+    const uint16_t code = requested.overridden ? requested.code : DefaultReference[c][range];
+    if (previous.code != code) {
+        writeReference(c, code);
+        if (!runtimeRegister(0x01, applied.timebase)) {
+            writeReference(c, previous.code);
+            hardwareSynchronized = runtimeRegister(0x01, applied.timebase);
+            captureSettledAfter(milliseconds(), true);
+            return DataStatus::HardwareError;
+        }
+        captureSettledAfter(milliseconds(), true);
+    }
+    userReference[c][range] = requested;
+    return DataStatus::Ok;
 }
 }
 
@@ -291,7 +316,6 @@ DataStatus initializeAcquisition() {
     output(GpioB, 12, true); // Keep the stock serial NOR deselected.
     output(GpioD, 2, false);
     output(GpioD, 3, true);
-    output(GpioD, 6, true);
 
     reg(Crm + 0x1c) |= bit(15);
     reg(Spi3) = SpiMasterMode3 | SpiArmDivider;
@@ -426,19 +450,34 @@ FactoryScopeTrim factoryAcquisitionTrim(scope::Channel channel) {
                                          FactoryScopeCalibration::bank(applied.timebase, 0), applied.range[c]);
 }
 
+bool acquisitionReference(scope::Channel channel, AcquisitionReference &reference) {
+    const unsigned c = unsigned(channel);
+    if (c >= 2) return false;
+    reference = activeReference(applied, c);
+    return true;
+}
+
+DataStatus setAcquisitionReferenceCode(scope::Channel channel, uint16_t code) {
+    return changeReference(channel, {code, true});
+}
+
+DataStatus resetAcquisitionReference(scope::Channel channel) {
+    return changeReference(channel, {});
+}
+
 DataStatus setAcquisitionCalibration(scope::Channel channel, ScopeCalibrationPoint first, ScopeCalibrationPoint second) {
     const unsigned index = unsigned(channel);
     if (index >= 2) return DataStatus::InvalidArgument;
     const auto calibration = ScopeCalibration::fromPoints(first, second);
     if (!calibration.valid()) return DataStatus::InvalidArgument;
-    activeCalibration(index) = calibration;
+    calibrationSlot(index) = {calibration, activeReference(applied, index).code};
     return DataStatus::Ok;
 }
 
 DataStatus clearAcquisitionCalibration(scope::Channel channel) {
     const unsigned index = unsigned(channel);
     if (index >= 2) return DataStatus::InvalidArgument;
-    activeCalibration(index) = {};
+    if (activeCalibration(index).valid()) calibrationSlot(index) = {};
     return DataStatus::Ok;
 }
 
@@ -491,22 +530,13 @@ DataStatus serviceAcquisition(uint32_t now) {
         const double mv = std::clamp(calibration.voltsPerCode * 32 * 1000, 1.0, double(UINT32_MAX));
         channel.millivoltsPerDivision = uint32_t(mv + 0.5);
     }
-    const bool ordered = handover && (findRotation(raw[0], next.origin) || findRotation(raw[1], next.origin));
-    if (ordered) {
-        // EXP-53 found the crossing within 24 points of the middle of the
-        // ordered record. Locate the closest actual CH1 crossing on either edge.
-        unsigned nearest = 25;
-        const auto triggerThreshold = uint8_t(applied.triggerLevel + 128);
-        for (unsigned point = TriggerMidpoint - 24; point <= TriggerMidpoint + 24; ++point) {
-            const uint8_t before = raw[0][(next.origin + point - 1) % AcquisitionSamples];
-            const uint8_t after = raw[0][(next.origin + point) % AcquisitionSamples];
-            const unsigned distance = unsigned(std::abs(int(point) - int(TriggerMidpoint)));
-            if ((before < triggerThreshold) != (after < triggerThreshold) && distance < nearest) {
-                nearest = distance;
-                next.triggered = true;
-                next.triggerIndex = point;
-                next.triggerEdge = {applied.triggerLevel, scope::Channel::Ch1, after > before, true};
-            }
+    if (handover) {
+        const auto alignment = alignHandover(raw[0], raw[1], uint8_t(applied.triggerLevel + 128));
+        if (alignment.valid) {
+            next.origin = alignment.origin;
+            next.triggered = true;
+            next.triggerIndex = alignment.triggerIndex;
+            next.triggerEdge = {applied.triggerLevel, scope::Channel::Ch1, alignment.rising, true};
         }
     }
     next.timingVerified = next.triggered && applied.timebase != 0x0d;
