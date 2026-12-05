@@ -57,10 +57,47 @@ Alle folgenden Punkte sind Ziele dieses neuen Projekts, keine Zusicherung bereit
 | P2 | DSP | FFT, XY, MATH, Referenzkurven, Persistenz, Bode-Analyse |
 | P2 | UI | Deutsch/Englisch, moderne Layouts, Farbschemata, Decoder-Splitview |
 | P3 | Erweiterte Trigger, AWG, tiefer Messspeicher | FPGA-, ADC-, DAC-, RAM- und Flash-Grenzen zunächst messen |
-| P3 | WLAN/BLE | Optionales separates ESP32-Modul erst nach Schnittstellenprüfung |
+| P3 | WLAN/BLE | Interner ESP32-C3 SuperMini nach OpenOSC-Vorbild; siehe WLAN-Entwurfsentscheidung |
 | P3 | Dual-Boot | Nur nach belastbarem Flashlayout- und Recovery-Nachweis |
 
 Hinweis: RS-485 ist eine elektrische Schnittstelle, kein eigenes Anwendungsprotokoll. UART/Modbus werden aus geeigneten Signalen dekodiert. Bei SPI sind mit zwei Kanälen nicht alle Signale gleichzeitig erfassbar.
+
+## WLAN/BLE – verbindliche Entwurfsentscheidung
+
+Ausschließlich interner Einbau eines **ESP32-C3 SuperMini (4 MiB Flash)** nach dem Vorbild von OpenOSC. Keine externe USB-WLAN-Variante und kein ESP32-S3.
+
+### Hardware und Versorgung
+
+- Vier Leitungen: geschaltete digitale 3,3-V-Versorgung des FNIRSI direkt an 3V3 des SuperMini (Onboard-Regler umgehen), digitale Masse, TX und RX.
+- ESP-Pinbelegung wie im Vorbild: GPIO4 = Empfang/Wake vom Messgerät, GPIO3 = Senden zum Messgerät.
+- Kein zusätzlicher Regler im bevorzugten Aufbau. Direkte Versorgung erst freigeben, wenn Spannungsstabilität, Leistungsreserve und WLAN-Stromspitzen messtechnisch bestätigt sind. Falls die Schiene ungeeignet ist, separate geschaltete 3,3-V-Versorgung als notwendige Abweichung dokumentieren.
+- Beim Ausschalten des Messgeräts muss der ESP vollständig stromlos werden. Rückspeisung über GPIO oder USB verhindern.
+- Bevorzugte MCU-Schnittstelle: UART4 mit Remap PA0/PA1; alternativ UART8 (PC2/PC3), sofern die tatsächliche Beschaltung und Zugänglichkeit nachgewiesen sind. SWD möglichst erhalten; vorhandene RX/TX-Pads der Multimeterkommunikation nicht verwenden.
+- Galvanische Trennung des Multimeters, Sicherheitsabstände und analoge Messqualität erhalten. Antennenposition, Bauraum und HF-Störeinflüsse prüfen.
+
+### Firmware und Verhalten wie OpenOSC
+
+- Originale ESP32-C3 Companion-Firmware möglichst unverändert übernehmen; instrumentenseitiges Gegenstück für AT32 entwickeln.
+- Kompatibles serielles Framing (COBS, CRC, Wiederholungen, Flusskontrolle), 500 kbaud initial, 8N2, Aushandlung bis 4 Mbaud nach Validierung. Wake-Puls, invertierte Pegel bzw. Idle-Verhalten und Umschaltung auf UART anhand des Upstream-Protokolls prüfen.
+- WLAN-Sendeleistung standardmäßig 8,5 dBm, einstellbar 2–20 dBm; höhere Einstellungen erst nach Versorgungstest freigeben.
+- WLAN/BLE bei Bedarf einschalten, im deaktivierten Zustand Deep Sleep, Aufwecken über GPIO4. Standardmäßig 15 Minuten Leerlauf-Timeout, konfigurierbar wie im Vorbild.
+- Access Point und Station-Modus, OpenOSC Panel, SCPI über TCP 5025, WebSocket und BLE; optionale Relay-/MCP-Anbindung.
+- WLAN-Updates für Companion und perspektivisch das Messgerät; letzteres erst nach Nachweis einer sicheren, kalibrierungserhaltenden Recovery-Prozedur.
+- Messdatenerfassung hat Vorrang; Übertragungen bei Bedarf zwischen Erfassungen planen. Keine ungeschützten SCPI-Ports ins Internet freigeben.
+
+### Freigabeprüfungen
+
+Platinenrevision, freie UART-Pins und Lötpunkte, 3,3-V-Schiene unter WLAN-Spitzenlast, Ausschaltverhalten, mechanischer Einbau, Funkreichweite, Messrauschen mit WLAN an/aus, UART-Protokollkompatibilität und Wiederherstellung testen. Der Entwurf ist beschlossen, aber noch nicht am FNIRSI validiert. Keine verbindliche Lötanleitung vor Abschluss der Hardwareprüfung.
+
+### Quellen
+
+- [OpenOSC Wireless Module – Originalverdrahtung, Energieverwaltung, Protokoll und Firmware](https://github.com/bve/OpenOSC/tree/main/src/esp32c3)
+- [OpenOSC Panel](https://github.com/Fyfar/openosc-panel)
+- [OpenOSC Remote Relay](https://github.com/bve/OpenOSC/tree/main/tools/remote_relay)
+- [FNIRSI-Pinbelegung](https://github.com/DavidClawson/OpenScope-2C53T/blob/main/reverse_engineering/HARDWARE_PINOUT.md)
+- [FNIRSI-Platinenrevisionen](https://github.com/DavidClawson/OpenScope-2C53T/blob/main/docs/board_revisions.md)
+- [AT32 Firmware Library](https://github.com/ArteryTek/AT32F403A_407_Firmware_Library)
+- [Espressif Hardware Design Guidelines](https://docs.espressif.com/projects/esp-hardware-design-guidelines/en/latest/esp32c3/)
 
 ## Entwicklungsregeln
 
