@@ -7,3 +7,6 @@ idf_component_register(
     REQUIRES bt bootloader_support esp_driver_gpio esp_driver_spi esp_event esp_http_server
              esp_hw_support esp_netif esp_psram esp_timer esp_wifi lwip nvs_flash)
 target_compile_features(${COMPONENT_LIB} PRIVATE cxx_std_17)
+if(OPENOSC_FNIRSI_ESP_BOARD STREQUAL "xiao")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE OPENOSC_FNIRSI_XIAO_ESP32S3=1)
+endif()

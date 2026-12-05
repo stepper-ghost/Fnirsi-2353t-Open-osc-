@@ -1,26 +1,29 @@
 # FNIRSI 2C53T wireless coprocessor
 
-This ESP-IDF project runs on the Waveshare ESP32-S3-Zero-N8R8, SKU 33879. It uses the module's octal PSRAM for a volatile byte store. INFO returns the usable allocation in bytes, or zero when PSRAM is unavailable. SPI DMA uses separate, word-aligned internal buffers. [Waveshare N8R8 specifications](https://www.waveshare.com/esp32-s3-zero.htm?sku=33879)
+This ESP-IDF project supports the Waveshare ESP32-S3-Zero-N8R8 (SKU 33879) and the standard Seeed Studio XIAO ESP32-S3. Both use 8 MB flash and 8 MB octal PSRAM. INFO returns the usable volatile allocation in bytes, or zero when PSRAM is unavailable. SPI DMA uses separate, word-aligned internal buffers. [Waveshare specifications](https://www.waveshare.com/esp32-s3-zero.htm?sku=33879) · [Seeed specifications and pin map](https://wiki.seeedstudio.com/xiao_esp32s3_getting_started/#hardware-overview)
 
 ## Build
 
 Activate ESP-IDF 5.5.5 or later in the 5.x series and build from the repository root.
 
 ```sh
-idf.py -C src/esp32s3 build
+idf.py -C src/esp32s3 -B build/fnirsi-esp32s3-waveshare -D OPENOSC_FNIRSI_ESP_BOARD=waveshare build
+idf.py -C src/esp32s3 -B build/fnirsi-esp32s3-xiao -D OPENOSC_FNIRSI_ESP_BOARD=xiao build
 ```
 
-The application binary is `src/esp32s3/build/openosc_fnirsi_companion.bin`. ESP-IDF also builds the ESP bootloader and ESP partition table. These artifacts are for the ESP32-S3 USB programming interface.
+The default profile is `waveshare`. Each build directory contains `openosc_fnirsi_companion.bin`, the ESP bootloader, the ESP partition table and flash arguments for that profile. Use the build directory for the selected board when programming its USB interface. The ESP boot log prints the board name and GPIO mapping.
 
 ## SPI
 
-| Signal | ESP32-S3 GPIO | Direction at ESP |
-|---|---:|---|
-| CS, active low | 10 | Input |
-| MOSI | 11 | Input |
-| SCK | 12 | Input |
-| MISO | 13 | Output |
-| READY, active high | 9 | Output |
+| Signal | Waveshare GPIO | XIAO edge pad (GPIO) | Direction at ESP |
+|---|---:|---|---|
+| CS, active low | 10 | D3 (GPIO4) | Input |
+| MOSI | 11 | D10 (GPIO9) | Input |
+| SCK | 12 | D8 (GPIO7) | Input |
+| MISO | 13 | D9 (GPIO8) | Output |
+| READY, active high | 9 | D4 (GPIO5) | Output |
+
+The XIAO mapping uses the standard board without the Sense expansion attached. Connect the XIAO antenna to its U.FL socket for wireless operation. [Seeed hardware overview](https://wiki.seeedstudio.com/xiao_esp32s3_getting_started/#hardware-overview)
 
 These are firmware assignments on the ESP module. See the [integration notes](../../docs/SPI-COPROCESSOR.md) for the AT32 side and the required checks for bus isolation and power. Use SPI mode 0, MSB first, with 1 MHz as the initial bring-up clock. [Espressif SPI slave timing and DMA requirements](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-reference/peripherals/spi_slave.html)
 

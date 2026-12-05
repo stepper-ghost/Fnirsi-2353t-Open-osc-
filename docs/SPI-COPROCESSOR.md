@@ -1,15 +1,15 @@
 # FNIRSI SPI coprocessor
 
-The AT32 is the SPI2 master and the Waveshare ESP32-S3-Zero-N8R8 (SKU 33879) is the slave. The module uses its octal PSRAM for volatile measurement records and internal aligned SRAM for SPI DMA.
+The AT32 is the SPI2 master. The slave can use the Waveshare ESP32-S3-Zero-N8R8 (SKU 33879) or standard Seeed Studio XIAO ESP32-S3 profile. The module uses its octal PSRAM for volatile measurement records and internal aligned SRAM for SPI DMA.
 
-| Signal | AT32 | Waveshare |
-|---|---|---|
-| SCK | PB13 | GPIO12 |
-| MOSI | PB15 | GPIO11 |
-| MISO | PB14 | GPIO13 |
-| CS (active low) | Board-review pending | GPIO10 |
-| READY (active high) | Board-review pending | GPIO9 |
-| W25Q128 CS (active low) | PB12 | Dedicated to NOR |
+| Signal | AT32 | Waveshare | XIAO edge pad (GPIO) |
+|---|---|---|---|
+| SCK | PB13 | GPIO12 | D8 (GPIO7) |
+| MOSI | PB15 | GPIO11 | D10 (GPIO9) |
+| MISO | PB14 | GPIO13 | D9 (GPIO8) |
+| CS (active low) | Board-review pending | GPIO10 | D3 (GPIO4) |
+| READY (active high) | Board-review pending | GPIO9 | D4 (GPIO5) |
+| W25Q128 CS (active low) | PB12 | Dedicated to NOR | Dedicated to NOR |
 
 PB12 stays high when SPI2 is assigned to the coprocessor. Verify MISO releases at CS high before wiring these pins in parallel with NOR, or provide a qualified tri-state buffer. Confirm the power rail and startup current, the behavior when either side is unpowered, and the FPGA and measurement operation with radio traffic. PC2 is already in use.
 
@@ -19,6 +19,6 @@ FSP1 uses fixed 1048-byte SPI mode 0 packets, explicit little-endian fields, CRC
 
 `INFO` returns the allocated PSRAM size. `READ` and `WRITE` access byte ranges of up to 1024 bytes. Operation 4 carries one existing OpenOSC Companion frame for radio control and SCPI streaming. The ESP uses a dedicated network stack and relays the bytes to the OpenOSC guest. The current FNIRSI guest does not expose a USB SCPI device class.
 
-ESP configuration, toolchain and radio interface details: [ESP32-S3 firmware](../src/esp32s3/README.md). Source for the board variant: [Waveshare SKU 33879](https://www.waveshare.com/esp32-s3-zero.htm?sku=33879).
+The [ESP32-S3 firmware guide](../src/esp32s3/README.md) lists the build profiles and radio interface. [Waveshare SKU 33879](https://www.waveshare.com/esp32-s3-zero.htm?sku=33879) · [Seeed pin map](https://wiki.seeedstudio.com/xiao_esp32s3_getting_started/#hardware-overview)
 
 Host codec test: `c++ -std=c++17 -Wall -Wextra -Werror -Iinclude tests/test_spi_protocol.cpp -o spi-test`.

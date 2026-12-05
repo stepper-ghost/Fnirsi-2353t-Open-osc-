@@ -23,9 +23,22 @@ namespace link = fnirsi::link;
 namespace osc = openosc::companion;
 constexpr char Tag[] = "fnirsi_spi";
 constexpr auto Host = SPI2_HOST;
+#if defined(OPENOSC_FNIRSI_XIAO_ESP32S3)
+// Seeed XIAO ESP32-S3 base board, using only castellated edge pads.
+constexpr char BoardName[] = "Seeed XIAO ESP32-S3";
+constexpr auto ChipSelect = GPIO_NUM_4; // D3
+constexpr auto Ready = GPIO_NUM_5;      // D4
+constexpr auto Clock = GPIO_NUM_7;      // D8
+constexpr auto Mosi = GPIO_NUM_9;       // D10
+constexpr auto Miso = GPIO_NUM_8;       // D9
+#else
+constexpr char BoardName[] = "Waveshare ESP32-S3-Zero-N8R8";
 constexpr auto ChipSelect = GPIO_NUM_10;
 constexpr auto Ready = GPIO_NUM_9;
-constexpr int Clock = 12, Mosi = 11, Miso = 13;
+constexpr auto Clock = GPIO_NUM_12;
+constexpr auto Mosi = GPIO_NUM_11;
+constexpr auto Miso = GPIO_NUM_13;
+#endif
 // Room for one extra DMA word so overlong clocks cannot be reported as a valid slot.
 constexpr size_t DmaBytes = link::Packet + 4;
 static_assert(link::Packet % 4 == 0);
@@ -38,6 +51,8 @@ void spiReady(spi_slave_transaction_t *) { gpio_set_level(Ready, 1); }
 void spiDone(spi_slave_transaction_t *) { gpio_set_level(Ready, 0); }
 
 void initializeSpi() {
+    ESP_LOGI(Tag, "%s, SPI GPIOs SCK=%d MOSI=%d MISO=%d CS=%d READY=%d",
+             BoardName, int(Clock), int(Mosi), int(Miso), int(ChipSelect), int(Ready));
     ESP_ERROR_CHECK(gpio_set_level(Ready, 0));
     ESP_ERROR_CHECK(gpio_set_direction(Ready, GPIO_MODE_OUTPUT));
     spi_bus_config_t bus{};
