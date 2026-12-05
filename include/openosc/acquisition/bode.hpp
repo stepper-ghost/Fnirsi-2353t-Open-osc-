@@ -102,6 +102,8 @@ public:
     virtual bool configure(const ScopeRequest &request) = 0; // The capture for a point.
     virtual uint64_t nowUs() const = 0;
     virtual bool frame(FrameLease &lease) = 0;               // The newest frame, if any.
+    // A hard acquisition fault differs from the temporary absence of a frame.
+    virtual bool captureFailed() const { return false; }
 protected:
     ~BodePort() = default;
 };
@@ -128,6 +130,12 @@ public:
     static constexpr uint32_t MinimumWaitMs = 3000;           // A record's deadline: at least this,
     static constexpr double WaitRecords = 4;                  // or this many records' durations.
     static constexpr uint32_t StepBudget = 4096;              // Points per channel a step reads.
+    struct Policy {
+        bool forceAc = true;
+        bool adjustRanges = true;
+        uint32_t minimumWaitMs = MinimumWaitMs;
+        uint32_t stepBudget = StepBudget;
+    };
     // The valid records' sums at the point (CH2/CH1 complex and magnitude, CH1 Vpp; floats: ten at most).
     struct Mean {
         float re = 0, im = 0, magnitude = 0, vpp = 0;
@@ -137,6 +145,8 @@ public:
         BodePoint of(const BodePoint &last, unsigned wanted) const; // `last`: the last valid (or any) record.
     };
     bool start(const BodeSettings &settings, const BodeGrid &grid, const ScopeRequest &base, BodePoint *points);
+    bool start(const BodeSettings &settings, const BodeGrid &grid, const ScopeRequest &base, BodePoint *points,
+               const Policy &policy);
     // One bounded step; true while the sweep runs.
     bool step(BodePort &port);
     void cancel();
@@ -151,6 +161,7 @@ public:
 
 private:
     BodeSettings settings_;
+    Policy policy_;
     BodeGrid grid_;
     ScopeRequest request_;
     BodePoint *points_ = nullptr;

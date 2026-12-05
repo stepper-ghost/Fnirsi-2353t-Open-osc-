@@ -134,14 +134,18 @@ uint64_t BodeSweep::timebaseFor(double frequencyHz) {
     return Timebases::Values[Count - 1];
 }
 bool BodeSweep::start(const BodeSettings &settings, const BodeGrid &grid, const ScopeRequest &base, BodePoint *points) {
+    return start(settings, grid, base, points, {});
+}
+bool BodeSweep::start(const BodeSettings &settings, const BodeGrid &grid, const ScopeRequest &base, BodePoint *points,
+                      const Policy &policy) {
     if (!grid.valid() || !points || grid.count > BodeSettings::MaximumPoints || running()) return false;
-    settings_ = settings; grid_ = grid; request_ = base; points_ = points;
+    settings_ = settings; policy_ = policy; grid_ = grid; request_ = base; points_ = points;
     for (unsigned i = 0; i < grid.count; ++i) points[i] = {};
     request_.frontend.enabled[0] = request_.frontend.enabled[1] = true;
     // GitHub #87: both inputs AC for the whole sweep, set once here so every point's capture (and each
     // range change) keeps them; a DUT's DC level would otherwise clip a range the tone fits in. The
     // user's couplings are the original's: restored with it.
-    request_.frontend.coupling[0] = request_.frontend.coupling[1] = Coupling::Ac;
+    if (policy_.forceAc) request_.frontend.coupling[0] = request_.frontend.coupling[1] = Coupling::Ac;
     request_.trigger.mode = TriggerMode::Auto;
     request_.trigger.channel = Channel::Ch1;
     request_.rollAuto = false;
@@ -192,7 +196,7 @@ bool BodeSweep::restartPoint(BodePort::Drive drive) {
 }
 uint64_t BodeSweep::recordWaitUs() const {
     const double recordUs = double(request_.timebaseNs) * 10 / 1000;
-    return uint64_t(std::max(double(MinimumWaitMs) * 1000, WaitRecords * recordUs));
+    return uint64_t(std::max(double(policy_.minimumWaitMs) * 1000, WaitRecords * recordUs));
 }
 void BodeSweep::Mean::add(const BodePoint &p) {
     const double h = std::pow(10.0, double(p.gainDb) / 20), phase = double(p.phaseDeg) * Pi / 180;
@@ -249,6 +253,7 @@ bool BodeSweep::step(BodePort &port) {
             }
         }
         lease_.release();
+        if (port.captureFailed()) { fail(Failure::Capture); return false; }
         if (port.nowUs() >= deadlineUs_) {
             if (records_) finishPoint(mean_.of(points_[index_], settings_.averages)); // What it has.
             else { BodePoint none; none.frequencyHz = float(actualHz_); none.flags = BodePoint::NoFrame; finishPoint(none); }
@@ -256,11 +261,11 @@ bool BodeSweep::step(BodePort &port) {
         return running();
     }
     case State::Measure: {
-        if (!tone_.step(lease_.view(), StepBudget)) return true;
+        if (!tone_.step(lease_.view(), policy_.stepBudget)) return true;
         lease_.release();
         const BodePoint point = tone_.result();
         bool adjusted = false;
-        if (adjustments_ < MaximumAdjustments && !(point.flags & (BodePoint::Incomplete | BodePoint::Uncalibrated |
+        if (policy_.adjustRanges && adjustments_ < MaximumAdjustments && !(point.flags & (BodePoint::Incomplete | BodePoint::Uncalibrated |
                                                                   BodePoint::Alias | BodePoint::FewCycles))) {
             for (unsigned c = 0; c < 2; ++c) {
                 auto &range = request_.frontend.range[c];

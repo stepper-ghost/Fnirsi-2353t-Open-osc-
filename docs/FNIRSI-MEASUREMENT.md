@@ -12,6 +12,8 @@ Der FPGA benötigt nach einem Kaltstart die Konfigurationsdaten aus `APP_2C53T_V
 
 Der Signalgenerator spielt bis zu 1.024 DAC-Codes zyklisch über DAC2 (PA5), Timer 7 und DMA2-Kanal 4. Diese Belegung ist aus dem Stock-Code rekonstruiert. Die Aktualisierungsrate ist auf 250 kS/s begrenzt, passend zur maximalen Einschwingzeit des DAC unter den im Datenblatt genannten Prüfbedingungen. Frequenz und Ausgangsamplitude am Geräteanschluss brauchen einen Prüfstandtest. [OpenScope-Rekonstruktion](https://github.com/DavidClawson/OpenScope-2C53T/blob/e5fdee06679deaed0de69b648381786263055cce/reverse_engineering/analysis_v120/FUN_08022d40_ripcord_reconcile_2026-06-13.md) [AT32F403A-Datenblatt](https://arterychip.com/download/DS/DS_AT32F403A_V2.04_EN.pdf#page=79)
 
+Der Bode-Sweep verwendet OpenOSCs Frequenzgangberechnung und DAC2 als Sinusanregung. CH1 misst am Eingang des Prüflings, CH2 am Ausgang. Beide Kanäle brauchen eine Kalibrierung für ihre gewählten Bereiche und Kopplungen. Der Sweep lässt diese Einstellungen bestehen und verwirft Datensätze ohne bestätigte Zeitfolge. Er deckt 5 Hz bis 3.906,25 Hz mit höchstens 64 Frequenzpunkten ab. Die Frequenz folgt dem tatsächlich eingestellten DAC-Timer. Ein Abschluss oder Abbruch schaltet den DAC-Ausgang ab und stellt die vorherige Erfassung wieder her. Gleichzeitige Erfassung und Ausgabe am Geräteanschluss sind am Prüfstand zu prüfen.
+
 Die Host-Prüfung deckt die Zeitbasistabelle, den Betrieb ohne eingebettete FPGA-Daten, die Validierung der Erfassungsparameter, die Kalibrierseitenstruktur, die Rekonstruktion gedrehter Erfassungen und unveränderte ADC-Codes in OpenOSCs Einzel- und Zweikanal-Lesepfaden ab.
 
 ```sh
