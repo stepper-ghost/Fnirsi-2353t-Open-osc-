@@ -49,11 +49,17 @@ struct ModePlan {
 constexpr ModePlan planFor(MeterFunction function) {
     constexpr uint16_t SpiEnable = 1U << 10;
     switch (function) {
+    case MeterFunction::Auto:        return {0x14, SpiEnable | 0x0bb}; // Auto uses voltage posture (#89).
     case MeterFunction::VoltageDc:   return {0x0c, SpiEnable | 0x0bb};
+    case MeterFunction::VoltageAc:   return {0x0d, SpiEnable | 0x0fb};
     case MeterFunction::Resistance:  return {0x0b, SpiEnable | 0x0d7};
     case MeterFunction::Diode:       return {0x0e, SpiEnable | 0x068};
     case MeterFunction::Continuity:  return {0x17, SpiEnable | 0x0ea}; // Stock mux arm 6.
     case MeterFunction::Capacitance: return {0x0a, SpiEnable | 0x0aa};
+    case MeterFunction::CurrentDc:   return {0x10, SpiEnable | 0x057};
+    case MeterFunction::CurrentAc:   return {0x15, SpiEnable | 0x093};
+    case MeterFunction::MilliampsDc: return {0x11, SpiEnable | 0x057};
+    case MeterFunction::MilliampsAc: return {0x16, SpiEnable | 0x093};
     case MeterFunction::Temperature: return {0x12, SpiEnable | 0x0aa}; // Stock mux arm 5.
     default:                         return {};
     }
@@ -75,6 +81,8 @@ unsigned discard;
 bool echo;
 bool reportSeen;
 uint8_t report[12];
+uint8_t lastRawReport[12];
+bool rawReportAvailable;
 unsigned reportSize;
 
 constexpr unsigned QueueSize = 128;
@@ -165,6 +173,8 @@ void consume(uint8_t byte, uint32_t now) {
         return;
     }
     reading = decodeMeterReport(selected, report);
+    for (unsigned i = 0; i < sizeof(report); ++i) lastRawReport[i] = report[i];
+    rawReportAvailable = true;
     ++readingSequence;
     readingTimeMs = now;
 }
@@ -194,6 +204,7 @@ bool startMeter(MeterFunction function) {
     selected = function;
     reading = {DataStatus::Busy, "Starting multimeter"};
     reportSeen = echo = false;
+    rawReportAvailable = false;
     attempts = reportSize = discard = preambleStep = 0;
     readAt = writeAt = 0;
     seenErrors = errorCount;
@@ -241,6 +252,7 @@ void stopMeter() {
     restore(Tx, savedTx);
     restore(Rx, savedRx);
     phase = Phase::Off;
+    rawReportAvailable = false;
     reading = {DataStatus::NoData, {}};
 }
 
@@ -279,7 +291,8 @@ DataStatus serviceMeter(uint32_t now) {
             dueAt = now + 20;
             break;
         }
-        if (selected == MeterFunction::Diode && preambleStep < PreambleLength + 2U) {
+        if ((selected == MeterFunction::Diode || selected == MeterFunction::Continuity) &&
+            preambleStep < PreambleLength + 2U) {
             const uint16_t word = preambleStep++ == PreambleLength ? 0 : 0x002c;
             if (!transmit(word)) return fail(DataStatus::IoError, "Meter USART error");
             dueAt = now + 20;
@@ -315,8 +328,10 @@ DataStatus serviceMeter(uint32_t now) {
             if (!transmit(0x0509)) return fail(DataStatus::IoError, "Meter USART error");
             nextPollAt = now + PollMs;
         }
-        if (now - lastReportAt >= 4 * PollMs)
+        if (now - lastReportAt >= 4 * PollMs) {
             reading = {DataStatus::Stale, "Waiting for a fresh reading"};
+            rawReportAvailable = false;
+        }
         break;
     case Phase::Off:
         break;
@@ -326,6 +341,14 @@ DataStatus serviceMeter(uint32_t now) {
 
 const char* meterReading() {
     return reading.text;
+}
+
+const MeterDisplay& meterResult() { return reading; }
+
+bool meterRawReport(uint8_t (&output)[12]) {
+    if (!rawReportAvailable) return false;
+    for (unsigned i = 0; i < sizeof(output); ++i) output[i] = lastRawReport[i];
+    return true;
 }
 
 uint32_t meterReadingSequence() { return readingSequence; }
