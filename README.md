@@ -57,56 +57,27 @@ Alle folgenden Punkte sind Ziele dieses neuen Projekts, keine Zusicherung bereit
 | P2 | DSP | FFT, XY, MATH, Referenzkurven, Persistenz, Bode-Analyse |
 | P2 | UI | Deutsch/Englisch, moderne Layouts, Farbschemata, Decoder-Splitview |
 | P3 | Erweiterte Trigger, AWG, tiefer Messspeicher | FPGA-, ADC-, DAC-, RAM- und Flash-Grenzen zunächst messen |
-| P3 | WLAN/BLE | Interner ESP32-C3 SuperMini nach OpenOSC-Vorbild; siehe WLAN-Entwurfsentscheidung |
+| P3 | WLAN/BLE | Interner ESP32-S3-Zero-N8R8 als SPI-Coprozessor; siehe Hardwareentscheidung |
 | P3 | Dual-Boot | Nur nach belastbarem Flashlayout- und Recovery-Nachweis |
 
 Hinweis: RS-485 ist eine elektrische Schnittstelle, kein eigenes Anwendungsprotokoll. UART/Modbus werden aus geeigneten Signalen dekodiert. Bei SPI sind mit zwei Kanälen nicht alle Signale gleichzeitig erfassbar.
 
-## WLAN/BLE – verbindliche Entwurfsentscheidung
+## SPI-Coprozessor – verbindliche Entwurfsentscheidung
 
-Ausschließlich interner Einbau eines **ESP32-C3 SuperMini (4 MiB Flash)** nach dem Vorbild von OpenOSC. Keine externe USB-WLAN-Variante und kein ESP32-S3.
+Waveshare ESP32-S3-Zero-N8R8 (8 MiB Flash, 8 MiB PSRAM), interner Einbau. Ersetzt die frühere C3/UART- und separate APS6404L-Planung. OpenOSC bleibt Hauptfirmware. Der ESP übernimmt WLAN/BLE, blockweisen Messdatenspeicher und später DSP/Decoder. Der AT32 bleibt für Messhardware und LVGL verantwortlich.
 
-### Hardware und Versorgung
+Geplanter gemeinsamer SPI2-Bus mit NOR: PB13 SCK -> GPIO12, PB15 MOSI -> GPIO11, PB14 MISO <- GPIO13; eigener CS -> GPIO10 und READY <- GPIO9. AT32-CS/READY-Pins noch nicht freigegeben. PC2 ist belegt; PB12 bleibt NOR-CS. SWD und isolierte DMM-Verbindung erhalten. 3,3 V/GND nur nach Messung der Stromreserve, keine Rückspeisung. MISO muss bei inaktivem CS hochohmig sein; vor Anschluss an den NOR-Bus elektrisch verifizieren oder separat puffern. SPI zunächst langsam, danach Benchmark. Keine direkt adressierbare RAM-Erweiterung und keine Zusicherung tiefer FPGA-Aufzeichnungen.
 
-- Vier Leitungen: geschaltete digitale 3,3-V-Versorgung des FNIRSI direkt an 3V3 des SuperMini (Onboard-Regler umgehen), digitale Masse, TX und RX.
-- ESP-Pinbelegung wie im Vorbild: GPIO4 = Empfang/Wake vom Messgerät, GPIO3 = Senden zum Messgerät.
-- Kein zusätzlicher Regler im bevorzugten Aufbau. Direkte Versorgung erst freigeben, wenn Spannungsstabilität, Leistungsreserve und WLAN-Stromspitzen messtechnisch bestätigt sind. Falls die Schiene ungeeignet ist, separate geschaltete 3,3-V-Versorgung als notwendige Abweichung dokumentieren.
-- Beim Ausschalten des Messgeräts muss der ESP vollständig stromlos werden. Rückspeisung über GPIO oder USB verhindern.
-- Bevorzugte MCU-Schnittstelle: UART4 mit Remap PA0/PA1; UART8 auf PC2/PC3 ist ausgeschlossen: PC2 ist laut aktuellem OpenScope-Treiber Teil der Kanalumschaltung. Andere Pins erst nach Beschaltungsprüfung. SWD möglichst erhalten; vorhandene RX/TX-Pads der Multimeterkommunikation nicht verwenden.
-- Galvanische Trennung des Multimeters, Sicherheitsabstände und analoge Messqualität erhalten. Antennenposition, Bauraum und HF-Störeinflüsse prüfen.
+Das ursprüngliche OpenOSC-Netzwerkverhalten (AP/STA, SCPI TCP 5025, WebSocket, BLE, Panel) bleibt Ziel. Der ursprüngliche UART-Transport wird durch SPI ersetzt, nicht die Anwendung. Basisgerät muss ohne Coprozessor funktionieren.
 
-### Firmware und Verhalten wie OpenOSC
+[Protokoll und Implementierungsstand](docs/SPI-COPROCESSOR.md)
 
-- Originale ESP32-C3 Companion-Firmware möglichst unverändert übernehmen; instrumentenseitiges Gegenstück für AT32 entwickeln.
-- Kompatibles serielles Framing (COBS, CRC, Wiederholungen, Flusskontrolle), 500 kbaud initial, 8N2, Aushandlung bis 4 Mbaud nach Validierung. Wake-Puls, invertierte Pegel bzw. Idle-Verhalten und Umschaltung auf UART anhand des Upstream-Protokolls prüfen.
-- WLAN-Sendeleistung standardmäßig 8,5 dBm, einstellbar 2–20 dBm; höhere Einstellungen erst nach Versorgungstest freigeben.
-- WLAN/BLE bei Bedarf einschalten, im deaktivierten Zustand Deep Sleep, Aufwecken über GPIO4. Standardmäßig 15 Minuten Leerlauf-Timeout, konfigurierbar wie im Vorbild.
-- Access Point und Station-Modus, OpenOSC Panel, SCPI über TCP 5025, WebSocket und BLE; optionale Relay-/MCP-Anbindung.
-- WLAN-Updates für Companion und perspektivisch das Messgerät; letzteres erst nach Nachweis einer sicheren, kalibrierungserhaltenden Recovery-Prozedur.
-- Messdatenerfassung hat Vorrang; Übertragungen bei Bedarf zwischen Erfassungen planen. Keine ungeschützten SCPI-Ports ins Internet freigeben.
-
-### Freigabeprüfungen
-
-Platinenrevision, freie UART-Pins und Lötpunkte, 3,3-V-Schiene unter WLAN-Spitzenlast, Ausschaltverhalten, mechanischer Einbau, Funkreichweite, Messrauschen mit WLAN an/aus, UART-Protokollkompatibilität und Wiederherstellung testen. Der Entwurf ist beschlossen, aber noch nicht am FNIRSI validiert. Keine verbindliche Lötanleitung vor Abschluss der Hardwareprüfung.
-
-### Quellen
-
-- [OpenOSC Wireless Module – Originalverdrahtung, Energieverwaltung, Protokoll und Firmware](https://github.com/bve/OpenOSC/tree/main/src/esp32c3)
-- [OpenOSC Panel](https://github.com/Fyfar/openosc-panel)
-- [OpenOSC Remote Relay](https://github.com/bve/OpenOSC/tree/main/tools/remote_relay)
-- [FNIRSI-Pinbelegung](https://github.com/DavidClawson/OpenScope-2C53T/blob/main/reverse_engineering/HARDWARE_PINOUT.md)
-- [FNIRSI-Platinenrevisionen](https://github.com/DavidClawson/OpenScope-2C53T/blob/main/docs/board_revisions.md)
-- [AT32 Firmware Library](https://github.com/ArteryTek/AT32F403A_407_Firmware_Library)
-- [Espressif Hardware Design Guidelines](https://docs.espressif.com/projects/esp-hardware-design-guidelines/en/latest/esp32c3/)
-
-## Optionale RAM-Erweiterung
-
-APS6404L (8 MiB SPI-PSRAM) am SPI2-Bus neben W25Q128, mit eigenem CS. Nicht direkt adressierbar; nur blockbasierte Auslagerung von Messdaten, keine LVGL-Heap-Erweiterung. CS-Pin, exakte Bauteilvariante, elektrische Versorgung, Bus-Arbitrierung, Refresh-/Transaktionsgrenzen und Timing sind vor Einbau zu validieren. Die Basisfirmware muss auch ohne Erweiterung booten. Siehe [Portierungsanalyse](docs/PORTING.md).
+Quellen: [Waveshare](https://www.waveshare.com/wiki/ESP32-S3-Zero), [ESP-IDF SPI Slave](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-reference/peripherals/spi_slave.html), [OpenOSC Companion](https://github.com/bve/OpenOSC/tree/main/src/esp32c3), [OpenScope Guest-Linker](https://github.com/DavidClawson/OpenScope-2C53T/blob/main/firmware/ld/at32f403a_guest.ld).
 
 ## Entwicklungsregeln
 
 1. Beide Upstreams analysieren und unveränderte Referenzbuilds dokumentieren. Eine Feature- und Dateimatrix mit Quellpfaden, Lizenz, Abhängigkeiten und Status erstellen.
-2. Bestehende OpenScope-Decoder bevorzugt evaluieren (UART, SPI, I²C, CAN, K-Line), bevor alternative Implementierungen übernommen werden.
+2. OpenOSC-Decoder und ihre Tests beibehalten; OpenScope nur als Hardware-Referenz nutzen.
 3. Hardwareunabhängige Module mit synthetischen Testvektoren testen; anschließend reale Busaufzeichnungen vergleichen.
 4. Keine Messwerte, unterstützten Abtastraten oder Kalibrierparameter erfinden. Unbekannte Werte ausdrücklich kennzeichnen.
 5. RAM, Flash, Stack, CPU-Last und Display-Performance für jeden Build erfassen.
