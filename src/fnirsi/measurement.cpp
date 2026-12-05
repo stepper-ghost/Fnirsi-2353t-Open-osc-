@@ -24,6 +24,8 @@ constexpr uintptr_t GpioE = 0x40011800;
 constexpr uintptr_t Spi3 = 0x40003c00;
 constexpr uintptr_t Dac = 0x40007400;
 constexpr uintptr_t Timer13 = 0x40001c00;
+constexpr uintptr_t NvicDisable = 0xe000e180, NvicClearPending = 0xe000e280;
+constexpr unsigned Exint0Irq = 6;
 
 constexpr unsigned FpgaCs = 6, FpgaClock = 3, FpgaMiso = 4, FpgaMosi = 5;
 constexpr unsigned BitstreamBytes = 115638;
@@ -165,15 +167,18 @@ void configureFrontend() {
     output(GpioD, 12, true); // CH1 DC.
     output(GpioD, 13, true); // CH2 DC.
 
-    // Latch the falling PC0 handover strobe in EXINT0 without an interrupt.
+    // Latch the falling PC0 handover strobe in EXINT0. Enable edge detection
+    // in the EXINT peripheral and keep its NVIC delivery disabled.
     drive(GpioC, 0, true);
     pinMode(GpioC, 0, 8); // Pull-up: an undriven pin is not a strobe.
     update(Iomux + 8, 15, 2);
-    update(Exint, bit(0), 0);
+    reg(NvicDisable) = bit(Exint0Irq);
+    reg(NvicClearPending) = bit(Exint0Irq);
     update(Exint + 4, bit(0), 0);
     update(Exint + 8, bit(0), 0);
     reg(Exint + 0x14) = bit(0);
     reg(Exint + 0x0c) |= bit(0);
+    reg(Exint) |= bit(0);
 }
 
 // EXP-53/54: a handover delivers a rotated ring. Only recognize an isolated
@@ -343,6 +348,8 @@ DataStatus serviceAcquisition(uint32_t now) {
     if (!readChannel(0x04, raw[0], markers[0]) || !readChannel(0x05, raw[1], markers[1]))
         return DataStatus::HardwareError;
     const bool handover = (reg(Exint + 0x14) & bit(0)) != 0;
+    reg(Exint + 0x14) = bit(0);
+    reg(NvicClearPending) = bit(Exint0Irq);
     const bool marked = markers[0] == 0x80 || markers[1] == 0x80;
     if (!marked && !varied(raw[0]) && !varied(raw[1])) return DataStatus::NoData;
     const Rational rate = acquisitionRate(timebase);
