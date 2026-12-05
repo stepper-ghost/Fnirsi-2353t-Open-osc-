@@ -31,7 +31,9 @@ Die Scope-Ansicht nutzt den OpenOSC-Renderer für Kurven, Zoom, Verschieben, Cur
 
 Bei verbundenem ESP speichert SAVE eine fertige Aufnahme im PSRAM. Ohne verbundenen ESP speichert die Taste im lokalen Benutzervolumen, sofern ein unterstütztes Volume vorliegt. `Recall last` lädt die letzte erreichbare Aufnahme. Run/Stop kehrt zur Live-Anzeige zurück. Das gespeicherte Format enthält Zeitbasis und Rohcodes. Für wieder geladene Aufnahmen fehlen darin Spannungs-Kalibrierkoeffizienten und Triggerposition.
 
-Der Signalgenerator öffnet mit abgeschaltetem Ausgang. Die Bedienseite bietet eine Kurvenvorschau, Frequenz bzw. AWG-Abtastrate, Tastgrad für Rechteck und Ausgangspegel in DAC-Codes. Run/Stop schaltet die Ausgabe. Die Bode-Funktion kann zwischen 5 Hz und 3.906,25 Hz bis zu 64 Punkte aufnehmen. Für Gewinn und Phase verwendet sie die beiden manuell kalibrierten Kanäle. Der Bode-Hardwarepfad mit gleichzeitiger Erfassung und DAC-Ausgabe ist am Gerät zu prüfen.
+Der Signalgenerator öffnet mit abgeschaltetem Ausgang. Die Bedienseite bietet eine Kurvenvorschau, Frequenz bzw. AWG-Abtastrate, Tastgrad für Rechteck und Ausgangspegel in DAC-Codes. Run/Stop schaltet die Ausgabe. Die Bode-Funktion kann zwischen 5 Hz und 3.906,25 Hz bis zu 64 Punkte aufnehmen. Für Verstärkung und Phase verwendet sie die beiden manuell kalibrierten Kanäle. Der Bode-Hardwarepfad mit gleichzeitiger Erfassung und DAC-Ausgabe ist am Gerät zu prüfen.
+
+Die Decoder-Ergebnisansicht verwendet die OpenOSC-Tabelle mit protokollspezifischen Details. Up/Down wählt ein Ereignis, Left/Right blättert und Select öffnet die Details.
 
 USB CDC ACM, USBTMC und Funk verwenden getrennte Sitzungen des OpenOSC-SCPI-Kerns. Die USB-Entwicklungskennung lautet `CAFE:4011`. Über CDC den virtuellen COM-Port mit DTR öffnen und `*IDN?\n` senden. Über USBTMC können Geräteanfragen mit EOM abgeschlossen werden. Der ESP stellt bei aktivierter Funkverbindung TCP 5025, WebSocket 5026 (`/scpi`) und den BLE Nordic UART Service bereit. Die USB-Erkennung am Gerät steht aus. [ESP-Dokumentation](../src/esp32s3/README.md)
 
@@ -53,6 +55,7 @@ USB CDC ACM, USBTMC und Funk verwenden getrennte Sitzungen des OpenOSC-SCPI-Kern
 | `MEM:RECALL [Adresse]`, `FILE:RECALL [Name]` | Eine Aufnahme aus PSRAM oder FAT in die Scope-Ansicht laden. Ohne Argument die zuletzt bekannte PSRAM-Adresse bzw. den größten vorhandenen FAT-Aufnahmenamen verwenden. |
 | `FILE:SAVE`, `FILE:CAT? [Index]`, `FILE:DATA? <Name>,<Offset>`, `FILE:DEL <Name>` | Lokale Aufnahme im Ordner `OPENOSC` speichern, auflisten, blockweise auslesen oder löschen. |
 | `DMM:FUNC <Index>`, `DMM:READ?`, `SYST:DMM:PACK?`, `SYST:DMM:STAT?` | Messmodus wählen, Anzeige abfragen, bestätigten Rohreport auslesen oder Statistik abrufen. Die Indizes stehen im Typ `MeterFunction`. |
+| `SYST:DISP:BRIG?`, `SYST:DISP:BRIG <25…100>`, `SYST:BATT:RAW?` | Displayhelligkeit lesen oder setzen, rohen Batterie-ADC-Code für die Diagnose lesen. Eine belegte Umrechnung in Prozent oder Ladestatus fehlt. |
 | `BODE:CONF <Start-Hz>,<Stopp-Hz>`, `BODE:ACT START\|CANC`, `BODE:STAT?`, `BODE:DATA?` | Frequenzgang mit DAC-Ausgang und zwei kalibrierten Live-Kanälen messen. CH1 misst am DUT-Eingang, CH2 am Ausgang. Die Funktion beendet die DAC-Ausgabe und stellt die Scope-Einstellungen nach Abschluss oder Abbruch wieder her. |
 | `SOUR:FREQ <Hz>`, `SOUR:FUNC`, `OUTP ON\|OFF`, `SOUR:ARB:DATA` | Frequenz und Wellenform konfigurieren, Ausgabe schalten oder einen binären AWG-Block mit DAC-Codes in den RAM laden. Standardformen nutzen 64 Tabellenpunkte. Der Gastbuild begrenzt den DAC auf 250 kSamples/s. |
 | `INST:SCOPE` | Zum Scope-Modus zurückkehren |

@@ -101,6 +101,8 @@ scope::BodeSettings bodeSettings = [] {
     settings.stopMillihertz = 1000000;
     return settings;
 }();
+scope::BodeSettings bodeRun;
+generator::Settings bodeExcitation;
 uint32_t bodeRevision;
 bool bodeVisible;
 
@@ -178,6 +180,11 @@ bool beginBode(const scope::BodeSettings &settings) {
         return false;
     }
     bodeSettings = settings;
+    bodeRun = settings;
+    bodeExcitation.level = generator::Level::Custom;
+    bodeExcitation.minimumCode = BodeMinimumDriveCode;
+    bodeExcitation.maximumCode = BodeMaximumDriveCode;
+    bodeExcitation.frequencyHz = generator::Frequency::rational(settings.startMillihertz);
     ++bodeRevision;
     bodeVisible = true;
     storage = "Bode sweep active";
@@ -532,6 +539,7 @@ void action(UiAction input) {
     case UiAction::ToggleFft: fft = !fft; renderNext = true; break;
     case UiAction::BodeToggle:
         if (bodeActive()) endBode();
+        else if (bodeVisible) bodeVisible = false;
         else beginBode(bodeSettings);
         break;
     case UiAction::NextDecoder: setProtocol(Protocol((unsigned(decode.settings().protocol) + 1) % unsigned(Protocol::Count))); break;
@@ -581,6 +589,11 @@ void action(UiAction input) {
         const uint8_t value = !ble;
         if (command(radio::Command::Bluetooth, &value, 1)) ble = value;
         radioStatusAt = 0;
+        break;
+    }
+    case UiAction::BacklightStep: {
+        const auto percent = backlightBrightness();
+        setBacklightBrightness(percent >= 100 ? 25 : std::min(100U, percent + 25));
         break;
     }
     case UiAction::ToggleMeter:
@@ -1366,6 +1379,24 @@ public:
     const char *version() const override { return "FNIRSI-DEV"; }
 
     bool extension(const scpi::Command &command, char *out, size_t size, int16_t &error) override {
+        if (scpi::Header::matches(command.header, "SYSTem:BATTery:RAW")) {
+            if (!command.query) error = -109;
+            else {
+                const auto battery = batteryStatus();
+                if (!battery.valid) error = -230;
+                else std::snprintf(out, size, "%u", unsigned(battery.adcCode));
+            }
+            return true;
+        }
+        if (scpi::Header::matches(command.header, "SYSTem:DISPlay:BRIGhtness")) {
+            if (command.query) std::snprintf(out, size, "%u", backlightBrightness());
+            else {
+                uint32_t percent;
+                if (!number(command.argument, percent) || percent < 25 || percent > 100) error = -222;
+                else setBacklightBrightness(unsigned(percent));
+            }
+            return true;
+        }
         if (scpi::Header::matches(command.header, "BODE:ACTion")) {
             if (command.query) error = -109;
             else if (scpi::Header::word(command.argument, "STARt")) {
@@ -1706,6 +1737,7 @@ int main() {
         const auto now = milliseconds();
         meterNowUs += uint64_t(now - previousTick) * 1000;
         previousTick = now;
+        serviceBattery(now);
         feedWatchdog();
         const auto key = serviceUi(now);
         if (!remotePanel || key == UiAction::PowerOff) action(key);
@@ -1731,7 +1763,13 @@ int main() {
         status.selectedChannel = channel;
         status.triggerLevel = triggerLevel;
         status.triggerLevelKnown = triggerLevelKnown;
+        status.brightness = backlightBrightness();
         status.decoder = decode.settings().enabled ? Protocols[unsigned(decode.settings().protocol)] : nullptr;
+        if (status.decoder) {
+            status.decodeResults = decode.results().published();
+            status.decodeSets = &decode.results();
+            status.decodeSettings = &decode.settings();
+        }
         status.storage = storage;
         status.wireless = !companionEnabled() ? "SPI pins unset" : !connected ? "ESP32 unavailable" : wireless;
         if (instrument == Instrument::Scope && bodeVisible) {
@@ -1739,7 +1777,11 @@ int main() {
             if (std::strcmp(bode.state, "IDLE")) {
                 status.bodePoints = bode.results;
                 status.bodeMeasured = bode.measured;
+                status.bodeCount = bode.points;
+                status.bodeRevision = bode.sweep;
                 status.bodeStatus = bode.state;
+                status.bodeRun = &bodeRun;
+                status.bodeExcitation = &bodeExcitation;
             }
         }
         char generatorText[64];

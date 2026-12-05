@@ -23,8 +23,9 @@ static_assert(CsPort < 5 && ReadyPort < 5 && CsPin < 16 && ReadyPin < 16);
 static_assert(!Wired || (CsPort != ReadyPort || CsPin != ReadyPin));
 static_assert(!Wired || (!(CsPort == 1 && CsPin >= 12) && !(ReadyPort == 1 && ReadyPin >= 12)));
 constexpr bool reserved(unsigned port, unsigned pin) {
-    // PC2 belongs to the FPGA, PC3/PB9 to the multimeter buzzer, PD6 to LCD reset.
-    return (port == 2 && (pin == 2 || pin == 3)) || (port == 1 && pin == 9) || (port == 3 && pin == 6);
+    // PC2: FPGA. PC3/PB9: buzzer. PB1: battery. PB8/PD6: LCD backlight/reset.
+    return (port == 2 && (pin == 2 || pin == 3)) || (port == 1 && (pin == 1 || pin == 8 || pin == 9))
+        || (port == 3 && pin == 6);
 }
 static_assert(!Wired || (!reserved(CsPort, CsPin) && !reserved(ReadyPort, ReadyPin)),
               "The coprocessor pins overlap a documented board function");

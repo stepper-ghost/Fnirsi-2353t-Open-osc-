@@ -61,6 +61,23 @@ def check_guest(target, source, env):
     stack, reset = struct.unpack_from("<II", data)
     if stack != 0x20037FE0 or not reset & 1 or not base <= reset - 1 < base + len(data):
         raise ValueError(f"Invalid FNIRSI guest vector table: SP={stack:#010x}, reset={reset:#010x}")
+    def vector(slot):
+        return struct.unpack_from("<I", data, 4 * slot)[0]
+
+    # External IRQs follow the 16 core vectors. All USB IRQs share a dispatcher.
+    usb = vector(16 + 19)
+    if usb != vector(16 + 20) or usb != vector(16 + 42):
+        raise ValueError("FNIRSI USB IRQ vectors must use one dispatcher")
+    handlers = (reset, vector(16), vector(15), vector(16 + 9), usb, vector(16 + 38))
+    if len(set(handlers)) != len(handlers) or any(
+        not address & 1 or not base <= address - 1 < base + len(data) for address in handlers
+    ):
+        raise ValueError("Invalid FNIRSI guest interrupt vectors")
+    if stock:
+        from extract_fnirsi_fpga import extract
+        payload = extract(Path(stock).resolve().read_bytes())
+        if data.count(payload) != 1:
+            raise ValueError("FNIRSI guest must contain the checked FPGA payload exactly once")
     print(f"Verified FNIRSI guest image at {base:#010x}, {len(data)} bytes")
 
 

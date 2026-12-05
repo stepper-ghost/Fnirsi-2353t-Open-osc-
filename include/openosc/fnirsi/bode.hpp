@@ -7,6 +7,7 @@ namespace openosc::fnirsi {
 inline constexpr uint64_t BodeMinimumMillihertz = 5000;
 inline constexpr uint64_t BodeMaximumMillihertz = uint64_t(MaximumGeneratorSampleRate) * 1000 / GeneratorWavePoints;
 inline constexpr unsigned BodeMaximumPoints = 64;
+inline constexpr uint16_t BodeMinimumDriveCode = 1024, BodeMaximumDriveCode = 3072;
 
 struct BodeSnapshot {
     scope::BodeSweep::State state = scope::BodeSweep::State::Idle;
@@ -22,7 +23,8 @@ struct BodeSnapshot {
 
 // Scope mode owns the hardware while a sweep runs. Call serviceBode in place
 // of the regular Scope and generator services, and cancel before leaving Scope.
-DataStatus startBode(const scope::BodeSettings &settings, uint16_t minimumCode = 1024, uint16_t maximumCode = 3072);
+DataStatus startBode(const scope::BodeSettings &settings, uint16_t minimumCode = BodeMinimumDriveCode,
+                     uint16_t maximumCode = BodeMaximumDriveCode);
 void cancelBode();
 void serviceBode(uint32_t now);
 BodeSnapshot bodeSnapshot();
