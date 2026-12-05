@@ -4,7 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
-#if defined(__ARM_FEATURE_DSP)
+#if defined(__ARM_FEATURE_DSP) && !defined(OPENOSC_FNIRSI_2C53T)
 #include "stm32h7xx.h" // CMSIS-Core: the Cortex-M7 SIMD intrinsics.
 #include <arm_acle.h>  // ACLE: the same instructions, not volatile, for those that leave the GE flags unread.
 #define OPENOSC_PAIR_SIMD 1
@@ -100,7 +100,7 @@ __attribute__((always_inline)) inline uint8_t FrameView::byteAt(unsigned channel
 // them, so an InterleavedCh1 point resolved from its neighbours is not corrected a second time.
 __attribute__((noinline, cold)) uint8_t FrameView::resolveGlitch(unsigned channel, size_t index, uint8_t raw) const {
     const uint32_t position = uint32_t(metadata_.origin + uint32_t(index)) % metadata_.ring;
-    if (metadata_.samples < 2) return corrected(raw, position);
+    if (!metadata_.correctParallelAdcGlitches || metadata_.samples < 2) return corrected(raw, position);
     const uint8_t before = byteAt(channel, index ? index - 1 : index + 1),
                   after = byteAt(channel, index + 1 < metadata_.samples ? index + 1 : index - 1);
     return AdcBusGlitch::stands(before, after) ? corrected(raw, position) : AdcBusGlitch::resolve(raw, before, after);

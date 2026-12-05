@@ -59,6 +59,9 @@ struct FrameMetadata {
     uint32_t sequence = 0, samples = 0, ring = 0, origin = 0, triggerIndex = 0;
     Layout layout = Layout::FourBanks;
     bool timingVerified = false, triggered = false, rolling=false;
+    // Directly sampled ZT703S/706S GPIO ADC buses can present transient bit patterns.
+    // Records from a buffered ADC interface carry the codes exactly as received.
+    bool correctParallelAdcGlitches = true;
     // A capture the trigger was forced on (TFOR): placed at the force point unless `triggered` (an
     // edge the settings ask for is in the data). Not part of any record or file format.
     bool forced = false;
