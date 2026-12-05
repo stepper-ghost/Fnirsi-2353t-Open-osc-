@@ -1,4 +1,4 @@
-"""Compile the vendored TinyUSB device, CDC class, and AT32 FSDEV port."""
+"""Compile TinyUSB device CDC and USBTMC over the AT32 FSDEV port."""
 from pathlib import Path
 
 Import("env")
@@ -14,6 +14,7 @@ env.BuildSources(
         "+<common/tusb_fifo.c>",
         "+<device/usbd.c>",
         "+<class/cdc/cdc_device.c>",
+        "+<class/usbtmc/usbtmc_device.c>",
         "+<portable/st/stm32_fsdev/dcd_stm32_fsdev.c>",
         "+<portable/st/stm32_fsdev/fsdev_common.c>",
     ],

@@ -15,17 +15,20 @@ constexpr uint32_t UsbPeripheral = 1u << 23;
 constexpr uint32_t UsbPullupOff = 1u << 1;
 constexpr uint32_t ClockReady = 1u << 1;
 constexpr unsigned UsbIrqs[] = {USBFS_H_CAN1_TX_IRQn, USBFS_L_CAN1_RX0_IRQn, USBFSWakeUp_IRQn};
-constexpr uint16_t ConfigSize = TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN;
+constexpr uint16_t ConfigSize = TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN
+    + TUD_USBTMC_IF_DESCRIPTOR_LEN + TUD_USBTMC_BULK_DESCRIPTORS_LEN;
 
-// Development VID/PID used by TinyUSB's single-CDC example.
+// Development VID/PID. A distinct product ID lets hosts cache the composite interface layout.
 constexpr tusb_desc_device_t Device{
     sizeof(tusb_desc_device_t), TUSB_DESC_DEVICE, 0x0200,
     TUSB_CLASS_MISC, MISC_SUBCLASS_COMMON, MISC_PROTOCOL_IAD,
-    CFG_TUD_ENDPOINT0_SIZE, 0xCAFE, 0x4001, 0x0100, 1, 2, 3, 1,
+    CFG_TUD_ENDPOINT0_SIZE, 0xCAFE, 0x4011, 0x0100, 1, 2, 3, 1,
 };
 constexpr uint8_t Config[] = {
-    TUD_CONFIG_DESCRIPTOR(1, 2, 0, ConfigSize, TUSB_DESC_CONFIG_ATT_SELF_POWERED, 2),
+    TUD_CONFIG_DESCRIPTOR(1, 3, 0, ConfigSize, TUSB_DESC_CONFIG_ATT_SELF_POWERED, 2),
     TUD_CDC_DESCRIPTOR(0, 4, 0x81, 8, 0x02, 0x82, 64),
+    TUD_USBTMC_IF_DESCRIPTOR(2, 2, 5, TUD_USBTMC_PROTOCOL_STD),
+    TUD_USBTMC_BULK_DESCRIPTORS(0x03, 0x83, 64),
 };
 static_assert(sizeof(Config) == ConfigSize);
 
@@ -67,6 +70,8 @@ void prepareInterrupts() {
 }
 
 namespace openosc::fnirsi {
+void serviceUsbTmc();
+
 bool initializeUsb() {
     if (tud_inited()) return true;
     if (!initializeClock()) return false;
@@ -83,7 +88,9 @@ bool initializeUsb() {
 }
 
 void serviceUsb() {
-    if (tud_inited()) tud_task_ext(0, false);
+    if (!tud_inited()) return;
+    tud_task_ext(0, false);
+    serviceUsbTmc();
 }
 
 bool usbConnected() { return tud_inited() && tud_cdc_connected(); }
@@ -135,7 +142,7 @@ extern "C" const uint8_t *tud_descriptor_configuration_cb(uint8_t index) {
 
 extern "C" const uint16_t *tud_descriptor_string_cb(uint8_t index, uint16_t) {
     static uint16_t descriptor[32];
-    constexpr const char *names[] = {"", "OpenOSC", "OpenOSC FNIRSI 2C53T", "", "SCPI Serial"};
+    constexpr const char *names[] = {"", "OpenOSC", "OpenOSC FNIRSI 2C53T", "", "SCPI Serial", "SCPI USBTMC"};
     unsigned length = 0;
     if (!index) {
         descriptor[1] = 0x0409;
