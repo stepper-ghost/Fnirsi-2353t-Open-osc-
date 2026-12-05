@@ -22,6 +22,8 @@ public:
     // decoded with the same parameters. Disabled: nothing held, nothing published.
     void configure(const Settings &settings);
     const Settings &settings() const { return settings_; }
+    // Use observed ADC code swing for single-ended logic on uncalibrated hardware.
+    void useRawThresholds(bool enabled);
     // A lease of the record to decode (moved in only when taken). False: kept by the caller.
     bool offer(scope::FrameLease &lease);
     // Whether offer() would take a record with this metadata now (idle, a different key or settings).
@@ -112,7 +114,7 @@ private:
     LevelRange ranges_[2];      // Auto hysteresis: each line's swing in the record (measuring_).
     uint8_t lineChannel_[2] = {0, 1};
     uint32_t minPulse_ = 0;     // In points of the running record.
-    bool measuring_ = false;
+    bool measuring_ = false, rawThresholds_ = false;
     DifferenceScale difference_;
     Transition transitions_[2 * PairBlock + 2], second_[PairBlock + 1];
     uint32_t position_ = 0, generation_ = 1, lastSequence_ = 0, skipped_ = 0, block_ = ThresholdStream::Block;

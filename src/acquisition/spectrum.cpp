@@ -63,11 +63,13 @@ __attribute__((noinline)) bool decimate(SpectrumStorage &s,const FrameView &fram
     const auto pushBlock=[&]() __attribute__((always_inline)) {
         if constexpr (sizeof(Word)==sizeof(uint32_t)) return reader.run(step,push)==step;
         else {
-            // Accumulate from zero for this block. The first three stages fit in signed
-            // 32 bits: the largest magnitude is 128 * C(step+2, 3), with step <= 256.
+            // Accumulate from zero for this block. The third stage needs more than
+            // 32 bits if this target supports a shorter transform at the same ring size.
             constexpr uint32_t maxStep=FrameMetadata::MaximumRing/SpectrumStorage::Capacity;
-            static_assert(int64_t(128)*maxStep*(maxStep+1)*(maxStep+2)/6 <= INT32_MAX);
-            int32_t first=0, second=0, third=0;
+            using Third = std::conditional_t<(int64_t(128)*maxStep*(maxStep+1)*(maxStep+2)/6 <= INT32_MAX),
+                                             int32_t, int64_t>;
+            int32_t first=0, second=0;
+            Third third=0;
             int64_t fourth=0;
             if (reader.run(step,[&](int16_t sample) __attribute__((always_inline)) {
                     first+=sample;

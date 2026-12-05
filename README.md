@@ -1,3 +1,7 @@
+# FNIRSI 2C53T port
+
+Build, usage, factory calibration preservation and current hardware verification status are documented in the [FNIRSI 2C53T port guide](docs/FNIRSI-2C53T.md). The sections below describe the OpenOSC upstream targets.
+
 # OpenOSC
 
 [![Total release downloads](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fbve%2FOpenOSC%2Fdownload-badges%2Fdownloads.json&query=%24.total&label=downloads&color=brightgreen&style=plastic)](https://github.com/bve/OpenOSC/releases)

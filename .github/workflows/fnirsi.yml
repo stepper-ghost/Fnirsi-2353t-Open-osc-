@@ -1,0 +1,64 @@
+name: Build FNIRSI guest
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  fnirsi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install platformio==6.1.19
+      - name: Run FNIRSI host tests
+        run: |
+          pio test -e native_fnirsi
+          python scripts/test_fnirsi_fft.py
+          for test in spi_protocol fnirsi_meter fnirsi_measurement; do
+            case "$test" in
+              spi_protocol) src="" ;;
+              fnirsi_meter) src="src/fnirsi/meter_report.cpp" ;;
+              fnirsi_measurement) src="src/fnirsi/measurement.cpp src/acquisition/frame.cpp" ;;
+            esac
+            c++ -std=c++17 -Wall -Wextra -Werror -Iinclude tests/test_"$test".cpp $src -o "/tmp/$test"
+            "/tmp/$test"
+          done
+      - name: Build guest with no proprietary FPGA input
+        run: pio run -e fnirsi_2c53t
+      - uses: actions/upload-artifact@v7
+        with:
+          name: OpenOSC-FNIRSI-2C53T-guest-development
+          path: .pio/build/fnirsi_2c53t/OpenOSC-FNIRSI-2C53T-guest.bin
+          if-no-files-found: error
+
+  coprocessor:
+    runs-on: ubuntu-24.04
+    container: espressif/idf:v5.5.6
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build Waveshare N8R8 firmware
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          idf.py -C src/esp32s3 build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: OpenOSC-FNIRSI-ESP32-S3
+          path: |
+            src/esp32s3/build/openosc_fnirsi_companion.bin
+            src/esp32s3/build/bootloader/bootloader.bin
+            src/esp32s3/build/partition_table/partition-table.bin
+            src/esp32s3/build/flash_args
+          if-no-files-found: error

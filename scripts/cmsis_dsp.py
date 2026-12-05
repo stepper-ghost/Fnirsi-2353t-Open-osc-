@@ -9,6 +9,10 @@ SOURCES = [ROOT / "vendor/cmsis_dsp/Source" / name for name in (
     "TransformFunctions/arm_cfft_radix8_f32.c", "TransformFunctions/arm_bitreversal2.c",
     "ComplexMathFunctions/arm_cmplx_mag_f32.c",
     "CommonTables/arm_common_tables.c", "CommonTables/arm_const_structs.c")]
-# RFFT 2048 = CFFT 1024 + the 2048-point real twiddles; nothing else from the 20 MB of tables.
-DEFINES = ["ARM_DSP_CONFIG_TABLES", "ARM_FFT_ALLOW_TABLES", "ARM_TABLE_TWIDDLECOEF_F32_1024",
-           "ARM_TABLE_BITREVIDX_FLT_1024", "ARM_TABLE_TWIDDLECOEF_RFFT_F32_2048"]
+def real_fft_defines(points):
+    complex_points = points // 2
+    return ["ARM_DSP_CONFIG_TABLES", "ARM_FFT_ALLOW_TABLES", f"ARM_TABLE_TWIDDLECOEF_F32_{complex_points}",
+            f"ARM_TABLE_BITREVIDX_FLT_{complex_points}", f"ARM_TABLE_TWIDDLECOEF_RFFT_F32_{points}"]
+
+
+DEFINES = real_fft_defines(2048)

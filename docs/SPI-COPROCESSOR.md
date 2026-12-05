@@ -1,9 +1,24 @@
-# SPI coprocessor v1 (prototype)
+# FNIRSI SPI coprocessor
 
-Hardware: Waveshare ESP32-S3-Zero-N8R8. AT32 SPI2 master; ESP SPI slave. Separate CS and active-high READY (one transaction queued); verify MISO isolation from the existing NOR before electrical connection. ESP slave DMA buffers must be aligned internal DMA-capable RAM unless the specific SDK and configuration qualify PSRAM DMA. Allocate data store from PSRAM dynamically; report actual usable capacity, not nominal 8 MiB.
+The AT32 is the SPI2 master and the Waveshare ESP32-S3-Zero-N8R8 (SKU 33879) is the slave. The module uses its octal PSRAM for volatile measurement records and internal aligned SRAM for SPI DMA.
 
-Protocol prototype in coprocessor/protocol.hpp: fixed 1048-byte SPI mode 0 packets, explicit little-endian fields, CRC32, sequence, bounds checking. Header 24 bytes, payload 1024 bytes. Request and response use separate transactions, with READY gating each. During request phase slave TX is dummy; during response phase master TX is dummy. After invalid requests return an invalid packet and reset to request phase. Master must resynchronize after timeout; physical reset or a defined recovery handshake is not yet implemented. No blind write retries across sessions. INFO reports allocated capacity; READ/WRITE address byte offsets, responses echo sequence and address, opcode bit 7 set. No persistence promised.
+| Signal | AT32 | Waveshare |
+|---|---|---|
+| SCK | PB13 | GPIO12 |
+| MOSI | PB15 | GPIO11 |
+| MISO | PB14 | GPIO13 |
+| CS (active low) | Board-review pending | GPIO10 |
+| READY (active high) | Board-review pending | GPIO9 |
+| W25Q128 CS (active low) | PB12 | Dedicated to NOR |
 
-Next implementation: ESP-IDF project and slave driver, AT32 SPI2 arbitration (NOR and coprocessor), timeout/recovery, buffer ownership and OpenOSC record adapters, then SCPI/WLAN/BLE and DSP. Host tests exercise codec, store bounds and integrity. Hardware and target builds not yet performed. Start SPI at 1 MHz and characterize before raising clock. ESP has a separate power budget; preserve isolation and measurement accuracy. No flashable firmware yet.
+PB12 stays high when SPI2 is assigned to the coprocessor. Verify MISO releases at CS high before wiring these pins in parallel with NOR, or provide a qualified tri-state buffer. Confirm the power rail and startup current, the behavior when either side is unpowered, and the FPGA and measurement operation with radio traffic. PC2 is already in use.
 
-Host test: `c++ -std=c++17 -Wall -Wextra -Werror tests/test_spi_protocol.cpp -o /tmp/fnirsi-spi-test && /tmp/fnirsi-spi-test`.
+On an electrically verified assembly, pass the CS and READY port/pin pairs as `OPENOSC_FNIRSI_SPI_CS_PORT`, `OPENOSC_FNIRSI_SPI_CS_PIN`, `OPENOSC_FNIRSI_SPI_READY_PORT` and `OPENOSC_FNIRSI_SPI_READY_PIN` C++ defines, for example through PlatformIO's `PLATFORMIO_BUILD_FLAGS` environment variable. Port numbers are 0 for A through 4 for E, and pins are 0–15. Leaving both port defines unset keeps normal builds electrically inactive. The AT32 starts at 937.5 kHz with the 120 MHz APB1 clock divided by 128.
+
+FSP1 uses fixed 1048-byte SPI mode 0 packets, explicit little-endian fields, CRC32 and a sequence. Each request and response takes a separate slot. READY goes high when a slot is queued, drops after it clocks out and stays low long enough for the master to observe it. A zero slot resynchronizes an interrupted two-slot exchange. The master verifies the response sequence, operation and address and avoids automatic write retries after a timeout.
+
+`INFO` returns the allocated PSRAM size. `READ` and `WRITE` access byte ranges of up to 1024 bytes. Operation 4 carries one existing OpenOSC Companion frame for radio control and SCPI streaming. The ESP uses a dedicated network stack and relays the bytes to the OpenOSC guest. The current FNIRSI guest does not expose a USB SCPI device class.
+
+ESP configuration, toolchain and radio interface details: [ESP32-S3 firmware](../src/esp32s3/README.md). Source for the board variant: [Waveshare SKU 33879](https://www.waveshare.com/esp32-s3-zero.htm?sku=33879).
+
+Host codec test: `c++ -std=c++17 -Wall -Wextra -Werror -Iinclude tests/test_spi_protocol.cpp -o spi-test`.

@@ -31,8 +31,11 @@ struct SpectrumResult {
     unsigned averaged=0; // Frames in the shown power mean (1 with FFT averages Off).
 };
 struct SpectrumStorage {
-    // Exactly 2048 points: the one CMSIS-DSP real FFT length whose tables are linked.
+#if defined(OPENOSC_FNIRSI_2C53T)
+    static constexpr unsigned Capacity=1024, MinimumCount=Capacity;
+#else
     static constexpr unsigned Capacity=2048, MinimumCount=Capacity;
+#endif
     // real: the windowed input (the FFT works in place on it), then this frame's magnitudes while they
     // join the mean; imaginary: the packed FFT output; amplitude: the shown magnitudes (their power mean).
     float real[Capacity],imaginary[Capacity],weights[Capacity],amplitude[Capacity/2+1];

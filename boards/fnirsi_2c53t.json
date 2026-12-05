@@ -1,0 +1,8 @@
+{
+  "build": {"cpu": "cortex-m4", "f_cpu": "240000000L", "mcu": "at32f403avgt7"},
+  "frameworks": [],
+  "name": "FNIRSI 2C53T (factory IAP guest)",
+  "upload": {"maximum_ram_size": 229344, "maximum_size": 954368, "protocol": "custom"},
+  "url": "https://github.com/DavidClawson/OpenScope-2C53T",
+  "vendor": "FNIRSI"
+}

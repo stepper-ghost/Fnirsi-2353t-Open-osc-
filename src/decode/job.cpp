@@ -13,6 +13,11 @@ void DecodeJob::configure(const Settings &settings) {
     if (!settings.enabled) results_.revoke(); // Off: an export lets go (its set may be rewritten next).
     results_.clear(); // Other parameters: a held set stays whole (its own settings hash) until released.
 }
+void DecodeJob::useRawThresholds(bool enabled) {
+    if (rawThresholds_ == enabled) return;
+    rawThresholds_ = enabled;
+    invalidate();
+}
 void DecodeJob::invalidate() {
     ++generation_;
     revoke();
@@ -59,11 +64,13 @@ DecodeStatus DecodeJob::sourceStatus(const scope::FrameMetadata &m) const {
 DecodeStatus DecodeJob::prepare(const scope::FrameMetadata &m, ResultSet &set) {
     const unsigned sources = settings_.sources();
     if (const auto status = sourceStatus(m); status != DecodeStatus::Decoding) return status;
+    if (rawThresholds_ && !m.timingVerified) return DecodeStatus::Timing;
+    if (rawThresholds_ && settings_.difference()) return DecodeStatus::NoScale;
     minPulse_ = 0; // The minimum pulse in points of this record (0: off), rounded up.
     if (settings_.minPulseNs && m.samplesPerSecond.valid())
         minPulse_ = uint32_t(std::ceil(double(settings_.minPulseNs) * m.samplesPerSecond.value() / 1e9));
     const bool difference = settings_.difference();
-    const bool automatic = settings_.hysteresis == Hysteresis::Auto;
+    const bool automatic = rawThresholds_ || settings_.hysteresis == Hysteresis::Auto;
     lines_ = difference ? 1 : uint8_t(sources == 3 ? 2 : 1);
     block_ = lines_ == 2 ? PairBlock : ThresholdStream::Block;
     set.lines = uint8_t(sources); set.difference = difference; set.hysteresisAuto = automatic;
@@ -78,10 +85,12 @@ DecodeStatus DecodeJob::prepare(const scope::FrameMetadata &m, ResultSet &set) {
             if (!(sources >> c & 1)) continue;
             // The scale and the threshold itself now (Auto: its band is known once the swing is).
             const int32_t threshold = settings_.threshold(c);
-            const auto codes = ThresholdCodes::of(m.channels[c], threshold, automatic ? 0 : settings_.hysteresisMv);
-            if (codes.status != ThresholdCodes::Status::Ok)
-                return codes.status == ThresholdCodes::Status::NoScale ? DecodeStatus::NoScale : DecodeStatus::OutOfRange;
-            set.thresholdMv[c] = threshold;
+            if (!rawThresholds_) {
+                const auto codes = ThresholdCodes::of(m.channels[c], threshold, automatic ? 0 : settings_.hysteresisMv);
+                if (codes.status != ThresholdCodes::Status::Ok)
+                    return codes.status == ThresholdCodes::Status::NoScale ? DecodeStatus::NoScale : DecodeStatus::OutOfRange;
+                set.thresholdMv[c] = threshold;
+            }
             lineChannel_[line] = uint8_t(c);
             ranges_[line++].begin(scope::Channel(c));
         }
@@ -94,7 +103,7 @@ DecodeStatus DecodeJob::prepare(const scope::FrameMetadata &m, ResultSet &set) {
 // Each line's hysteresis (Auto: from the swing just measured; Manual: the setting) into the set, then
 // its stream from the record's first point.
 DecodeStatus DecodeJob::beginStreams(const scope::FrameMetadata &m, ResultSet &set) {
-    const bool automatic = settings_.hysteresis == Hysteresis::Auto;
+    const bool automatic = rawThresholds_ || settings_.hysteresis == Hysteresis::Auto;
     const unsigned percent = Protocols::AutoHysteresisPercent;
     measuring_ = set.measuring = false;
     position_ = 0; set.processed = 0;
@@ -106,6 +115,15 @@ DecodeStatus DecodeJob::beginStreams(const scope::FrameMetadata &m, ResultSet &s
         for (unsigned line = 0; line < lines_; ++line) {
             const unsigned c = lineChannel_[line];
             const int32_t threshold = settings_.threshold(c);
+            if (rawThresholds_) {
+                const auto swing = ranges_[line].swing();
+                if (swing < 2) return DecodeStatus::OutOfRange;
+                const int32_t center = (ranges_[line].lowest() + ranges_[line].highest()) / 2;
+                const int32_t band = 1 + int32_t(swing * percent / 200);
+                const ThresholdCodes codes{int16_t(center + band), int16_t(center - band), ThresholdCodes::Status::Ok};
+                streams_[line].begin(codes, minPulse_, scope::Channel(c));
+                continue;
+            }
             uint32_t h = settings_.hysteresisMv;
             const auto codes = automatic ? ThresholdCodes::automatic(m.channels[c], threshold, ranges_[line].lowest(), ranges_[line].highest(), percent,
                                                                      Protocols::autoHysteresisFloorMv(settings_.protocol, threshold), h)
@@ -116,7 +134,7 @@ DecodeStatus DecodeJob::beginStreams(const scope::FrameMetadata &m, ResultSet &s
             streams_[line].begin(codes, minPulse_, scope::Channel(c));
         }
     }
-    set.levelsKnown = true;
+    set.levelsKnown = !rawThresholds_;
     return DecodeStatus::Decoding;
 }
 // Auto hysteresis: the lines' swing, block by block (one line in blocks of 128, as the decode); true
@@ -204,6 +222,7 @@ bool DecodeJob::searchBaud(scope::FrameLease &lease) {
     const auto &m = lease.view().metadata();
     const unsigned channel = settings_.channel;
     if (sourceStatus(m) != DecodeStatus::Decoding || !m.samplesPerSecond.valid()) return false;
+    if (rawThresholds_) return false;
     const bool automatic = settings_.hysteresis == Hysteresis::Auto; // Auto: the swing first, as a decode.
     searchDifference_ = settings_.difference();
     searchHysteresisMv_ = automatic ? 0 : settings_.hysteresisMv;
