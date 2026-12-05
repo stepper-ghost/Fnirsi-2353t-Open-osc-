@@ -12,6 +12,9 @@ constexpr uintptr_t GpioB = 0x40010c00;
 constexpr uintptr_t GpioC = 0x40011000;
 constexpr uintptr_t GpioE = 0x40011800;
 constexpr uintptr_t Usart2 = 0x40004400;
+constexpr uintptr_t Exint = 0x40010400;
+constexpr uintptr_t ComparatorMux = 0x40010008;
+constexpr uintptr_t Tmr11 = 0x40015400;
 constexpr uintptr_t NvicSetEnable1 = 0xe000e104;
 constexpr uintptr_t NvicClearEnable1 = 0xe000e184;
 constexpr uintptr_t NvicClearPending1 = 0xe000e284;
@@ -25,12 +28,19 @@ constexpr uint32_t PollMs = 250;
 constexpr uint32_t WakeLimitMs = 3000;
 constexpr uint32_t EchoLimitMs = 300;
 constexpr unsigned Attempts = 5;
+constexpr unsigned ContinuityIrq = 9;
+constexpr uint32_t ContinuityIrqMask = 1U << ContinuityIrq;
+constexpr uint32_t ContinuityLine = 1U << 3;
+constexpr uint32_t BuzzerHoldMs = 105;
+constexpr uint32_t BuzzerConfirmMs = 10;
 
 struct Pin { uintptr_t port; unsigned number; };
 constexpr Pin MuxPower{GpioC, 11};
 constexpr Pin ProbeState{GpioC, 7};
+constexpr Pin ContinuityInput{GpioC, 3};
+constexpr Pin BuzzerOutput{GpioB, 9};
 constexpr Pin AfePins[] = {{GpioC, 12}, {GpioE, 4}, {GpioE, 5}, {GpioE, 6}, {GpioA, 15},
-                           {GpioA, 10}, {GpioB, 10}, {GpioB, 11}, {GpioB, 9}, {GpioA, 6},
+                           {GpioA, 10}, {GpioB, 10}, {GpioB, 11}, BuzzerOutput, {GpioA, 6},
                            {GpioC, 6}};
 constexpr unsigned AfeCount = sizeof(AfePins) / sizeof(AfePins[0]);
 struct PortState { bool outputHigh; uint32_t mode; };
@@ -38,6 +48,7 @@ PortState savedAfe[AfeCount];
 PortState savedPower;
 PortState savedTx;
 PortState savedRx;
+PortState savedContinuity;
 constexpr Pin Tx{GpioA, 2};
 constexpr Pin Rx{GpioA, 3};
 
@@ -84,6 +95,10 @@ uint8_t report[12];
 uint8_t lastRawReport[12];
 bool rawReportAvailable;
 unsigned reportSize;
+bool continuityActive;
+volatile bool continuityEdgeSeen;
+volatile bool continuityConfirmed;
+volatile uint32_t lastContinuityEdge;
 
 constexpr unsigned QueueSize = 128;
 volatile uint8_t queue[QueueSize];
@@ -118,6 +133,55 @@ PortState snapshot(Pin pin) {
 void restore(Pin pin, PortState state) {
     drive(pin, state.outputHigh);
     setMode(pin, state.mode);
+}
+
+// Measured optocoupler input and tone in stock firmware: OpenScope-2C53T #87/#102.
+void startContinuity() {
+    savedContinuity = snapshot(ContinuityInput);
+    drive(ContinuityInput, true);
+    setMode(ContinuityInput, 8); // Pull-up input.
+    reg(ComparatorMux) = (reg(ComparatorMux) & ~(0xfU << 12)) | (2U << 12);
+    reg(Exint + 0x00) &= ~ContinuityLine;
+    reg(Exint + 0x08) |= ContinuityLine;
+    reg(Exint + 0x0c) &= ~ContinuityLine;
+    reg(Exint + 0x14) = ContinuityLine;
+
+    reg(0x40021018) |= 1U << 21; // TMR11 APB2 clock.
+    (void)static_cast<uint32_t>(reg(0x40021018));
+    reg(Tmr11 + 0x00) = 0;
+    reg(Tmr11 + 0x0c) = 0;
+    reg(Tmr11 + 0x28) = CoreClockHz / 50000U - 1U;
+    reg(Tmr11 + 0x2c) = 24;
+    reg(Tmr11 + 0x34) = 0;
+    reg(Tmr11 + 0x18) = 0x60; // CH1 PWM mode A.
+    reg(Tmr11 + 0x20) = 1;    // CH1 output, active high.
+    reg(Tmr11 + 0x44) = 1U << 15;
+    reg(Tmr11 + 0x14) = 1;    // Load the prescaler before starting.
+    setMode(BuzzerOutput, 0xb);
+    reg(Tmr11 + 0x00) = 1;
+
+    continuityEdgeSeen = continuityConfirmed = false;
+    continuityActive = true;
+    *reinterpret_cast<volatile uint8_t*>(0xe000e400 + ContinuityIrq) = 0xa0;
+    reg(0xe000e280) = ContinuityIrqMask;
+    reg(Exint + 0x00) |= ContinuityLine;
+    reg(0xe000e100) = ContinuityIrqMask;
+}
+
+void stopContinuity() {
+    reg(0xe000e180) = ContinuityIrqMask;
+    reg(Exint + 0x00) &= ~ContinuityLine;
+    reg(Exint + 0x14) = ContinuityLine;
+    reg(0xe000e280) = ContinuityIrqMask;
+    reg(Tmr11 + 0x34) = 0;
+    reg(Tmr11 + 0x00) = 0;
+    restore(ContinuityInput, savedContinuity);
+    continuityActive = false;
+}
+
+void serviceContinuity() {
+    const uint32_t lastEdge = lastContinuityEdge;
+    reg(Tmr11 + 0x34) = continuityConfirmed && milliseconds() - lastEdge < BuzzerHoldMs ? 10 : 0;
 }
 
 bool reached(uint32_t now, uint32_t deadline) {
@@ -243,6 +307,7 @@ bool startMeter(MeterFunction function) {
 
 void stopMeter() {
     if (phase == Phase::Off) return;
+    if (continuityActive) stopContinuity();
     reg(NvicClearEnable1) = IrqMask;
     reg(Usart2 + 0x0c) = 0;
     reg(NvicClearPending1) = IrqMask;
@@ -322,8 +387,11 @@ DataStatus serviceMeter(uint32_t now) {
         discard = 2;
         lastReportAt = now;
         nextPollAt = now + 20;
+        if (selected == MeterFunction::Auto || selected == MeterFunction::Continuity)
+            startContinuity();
         break;
     case Phase::Receive:
+        if (continuityActive) serviceContinuity();
         if (reached(now, nextPollAt)) {
             if (!transmit(0x0509)) return fail(DataStatus::IoError, "Meter USART error");
             nextPollAt = now + PollMs;
@@ -355,6 +423,18 @@ uint32_t meterReadingSequence() { return readingSequence; }
 uint32_t meterReadingTimeMs() { return readingTimeMs; }
 
 } // namespace openosc::fnirsi
+
+extern "C" void EXINT3_IRQHandler() {
+    using namespace openosc::fnirsi;
+    if (!(reg(Exint + 0x14) & ContinuityLine)) return;
+    reg(Exint + 0x14) = ContinuityLine;
+    const uint32_t now = milliseconds();
+    const uint32_t gap = now - lastContinuityEdge;
+    if (continuityEdgeSeen && gap <= BuzzerConfirmMs) continuityConfirmed = true;
+    else if (gap >= BuzzerHoldMs) continuityConfirmed = false;
+    lastContinuityEdge = now;
+    continuityEdgeSeen = true;
+}
 
 extern "C" void USART2_IRQHandler() {
     using namespace openosc::fnirsi;

@@ -9,7 +9,11 @@
 .word Default_Handler
 .endr
 .word SysTick_Handler
-.rept 19
+.rept 9
+.word Default_Handler
+.endr
+.word EXINT3_IRQHandler
+.rept 9
 .word Default_Handler
 .endr
 .word openosc_fnirsi_usb_irq /* USB high priority */
