@@ -374,24 +374,7 @@ void MeterScreen::update(const dmm::Result &result, bool held, DataStatus status
     // Statistics display shows the reading too (or its state, or HOLD): AVG is on the bar (GitHub #218).
     char text[128];
     const char *shownUnit = nullptr;
-    if (!MeterText::shown(result, text, sizeof text, shownUnit)) std::snprintf(text, sizeof text, "----.--");
-    if (relative && result.primary.valid()) {
-        const double measured = result.primary.si - reference;
-        // The prefixed form at the reading's quantum.
-        const auto prefix = dmm::DisplayPrefix::of(result);
-        const char *prefixed = nullptr;
-        if (prefix.format(measured, text, sizeof text, prefixed)) shownUnit = MeterText::unit(prefixed);
-        else {
-            NumericValue unit;
-            const double factor = UnitParser::parse("1", result.unit, unit) ? unit.si : 1;
-            std::snprintf(text, sizeof text, "--");
-            const unsigned decimals = dmm::Resolution::decimals(result);
-            const double value = result.primary.quantity == Quantity::Temperature
-                ? dmm::TemperatureUnits::display(measured, result.unit, true) : measured / factor;
-            if (!Decimal::fixed(value, decimals, text, sizeof text)) Decimal::number(value, text, sizeof text, 6);
-            shownUnit = MeterText::unit(result.unit);
-        }
-    }
+    if (!MeterText::shown(result, context.relative, text, sizeof text, shownUnit)) std::snprintf(text, sizeof text, "----.--");
     // OL stands alone, centred (GitHub #185); the card keeps the range's unit.
     const auto state = MeterText::state(result);
     elements.text(ElementId::Unit, state == DataStatus::Overload ? "" : shownUnit);

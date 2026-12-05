@@ -3,6 +3,10 @@
 #include "openosc/fnirsi/measurement.hpp"
 #include "openosc/fnirsi/scope_tools.hpp"
 #include "openosc/ui/components/menu_row.hpp"
+#include "openosc/ui/components/meter_reading.hpp"
+#include "openosc/ui/components/meter_summary.hpp"
+#include "openosc/ui/components/meter_trend.hpp"
+#include "openosc/ui/format/meter.hpp"
 #include "openosc/ui/waveform.hpp"
 
 #include <algorithm>
@@ -35,6 +39,7 @@ constexpr MenuEntry MenuItems[] = {
     {"Protocol decoder", UiAction::NextDecoder},
     {"Capture measurements", UiAction::RefreshScope},
     {"Store capture", UiAction::SaveCapture},
+    {"Recall last", UiAction::RecallCapture},
     {"Wi-Fi access point", UiAction::ToggleWifi},
     {"Bluetooth", UiAction::ToggleBle},
     {"Multimeter", UiAction::ToggleMeter},
@@ -67,6 +72,16 @@ lv_obj_t* measurementsLine[2];
 lv_obj_t* storageLine;
 lv_obj_t* radioLine;
 lv_obj_t* instrumentLine;
+lv_obj_t* meterPanel;
+lv_obj_t* meterValue;
+lv_obj_t* meterUnit;
+ui::MeterLook meterLook;
+ui::MeterSummary meterSummary;
+ui::MeterTrend meterTrend;
+dmm::TemperatureAxis meterTemperatureAxis;
+ui::ReadingFonts meterFonts;
+bool meterControls, showMeterTrend, meterRedraw;
+uint32_t lastMeterDraw;
 lv_obj_t* menu;
 lv_obj_t* menuTitle;
 ui::MenuRow menuRows[VisibleRows];
@@ -128,6 +143,80 @@ lv_obj_t* label(lv_obj_t* parent, int32_t x, int32_t y, int32_t width,
     lv_label_set_long_mode(widget, LV_LABEL_LONG_MODE_CLIP);
     lv_label_set_text(widget, text);
     return widget;
+}
+
+lv_obj_t* meterContainer(lv_obj_t* parent, int x, int y, int width, int height) {
+    auto* panel = lv_obj_create(parent);
+    lv_obj_remove_style_all(panel);
+    lv_obj_set_pos(panel, x, y);
+    lv_obj_set_size(panel, width, height);
+    lv_obj_set_scrollable(panel, false);
+    return panel;
+}
+
+void createMeterPanel(lv_obj_t* screen, Theme theme) {
+    theme.background = Background;
+    theme.muted = Muted;
+    theme.accent = Accent;
+    meterLook = ui::MeterStyles::look(ui::MeterStyles::Dark, ui::MeterStyles::Ibm, MeterAppearance(), theme, Accent);
+    meterFonts = ui::MeterStyles::reading(ui::MeterStyles::Ibm, 56);
+    meterPanel = meterContainer(screen, 0, 35, DisplayWidth, 172);
+    meterValue = ui::Elements::label(meterPanel, "");
+    meterUnit = ui::Elements::label(meterPanel, "");
+    lv_obj_set_style_text_font(meterUnit, ui::Elements::font(24), 0);
+    ui::Elements::textColor(meterUnit, meterLook.color(MeterRole::Unit));
+    auto* summary = meterContainer(meterPanel, 12, 88, ui::MeterSummary::Width, ui::MeterSummary::Height);
+    meterSummary.create(summary, meterPanel, meterPanel);
+    meterSummary.palette(meterLook);
+    meterSummary.metaRow(0, 27, 13, 308);
+    meterSummary.secondaryRow(12, 308, 74, true);
+    meterTrend.create(summary, theme);
+    meterTrend.palette(meterLook);
+    meterTrend.visible(false);
+    visible(meterPanel, false);
+}
+
+void updateMeterPanel(const UiStatus& status) {
+    const uint32_t now = lv_tick_get();
+    if (!meterRedraw && now - lastMeterDraw < 80) return;
+    lastMeterDraw = now;
+    meterRedraw = false;
+    const auto& shown = *status.meter;
+    const auto state = ui::MeterText::state(shown);
+    const bool relative = status.meterRelative && status.meterRelative->matches(shown);
+    const double reference = relative ? status.meterRelative->reference().si : 0;
+    const auto hold = status.meterHoldMode && *status.meterHoldMode ? status.meterHoldMode
+        : status.meterHeld ? "HOLD" : state == DataStatus::Ok ? "LIVE"
+        : state == DataStatus::Busy ? "Waiting" : ui::MeterText::caption(state);
+    char mode[32];
+    std::snprintf(mode, sizeof(mode), "%s%s", hold, relative || shown.peerRelative ? " REL" : "");
+    labelText(statusLine, mode);
+    char digits[32];
+    const char* unit = "";
+    if (!ui::MeterText::shown(shown, status.meterRelative, digits, sizeof(digits), unit))
+        std::snprintf(digits, sizeof(digits), "----.--");
+    const bool overload = state == DataStatus::Overload;
+    labelText(meterUnit, overload ? "" : unit);
+    ui::Elements::textColor(meterValue,
+        ui::MeterText::alert(state) ? meterLook.palette.alert : meterLook.color(MeterRole::Reading));
+    const lv_area_t box{8, 24, 311, 77};
+    ui::MeterReading::showRow(meterValue, meterUnit, digits, meterFonts, box, box,
+                              ui::MeterReading::UnitPlacement::CentredRow, 8, overload);
+    const bool trend = showMeterTrend && status.meterHistory;
+    const auto quantity = shown.primary.quantity;
+    // The packet provides counts, but the diode and capacitance full scales remain unverified.
+    const bool showBar = !trend && quantity != Quantity::Unknown && quantity != Quantity::Capacitance
+        && dmm::functionKind(shown.kind) != dmm::Kind::Diode;
+    meterSummary.statisticsRows(!trend);
+    meterSummary.bar(showBar);
+    meterSummary.update(shown, trend ? nullptr : status.meterStatistics, meterLook.color(MeterRole::Mode),
+                        reference, relative, shown.peerRelative, nullptr, state == DataStatus::Ok ? unit : nullptr);
+    if (showBar)
+        meterSummary.bar(shown, state, meterLook.color(MeterRole::Bar), status.meterRelative, &meterTemperatureAxis);
+    if (trend)
+        meterTrend.update(status.meterHistory, status.meterTrendTimeUs, quantity,
+                          reference, relative, shown.peerRelative, shown.unit);
+    meterTrend.visible(trend);
 }
 
 const char* captureStatus(DataStatus status) {
@@ -308,6 +397,17 @@ UiAction scopeAction(uint16_t pressed) {
         visible(menu, true);
         return UiAction::None;
     }
+    if (meterControls) {
+        if (isPressed(pressed, Button::RunStop)) return UiAction::MeterHoldToggle;
+        if (isPressed(pressed, Button::Select)) return UiAction::MeterRelativeToggle;
+        if (isPressed(pressed, Button::Auto)) return UiAction::MeterStatsReset;
+        if (isPressed(pressed, Button::Trigger)) return UiAction::MeterNextHoldMode;
+        if (isPressed(pressed, Button::Move)) {
+            showMeterTrend = !showMeterTrend;
+            meterRedraw = true;
+            return UiAction::None;
+        }
+    }
     if (isPressed(pressed, Button::RunStop)) return UiAction::ToggleHold;
     if (controlInScope) {
         if (isPressed(pressed, Button::Auto)) {
@@ -465,6 +565,7 @@ bool initializeUi(scope::SpectrumStorage& spectrum) {
     instrumentLine = label(screen, 8, 92, 304, "", Text);
     lv_obj_set_style_text_align(instrumentLine, LV_TEXT_ALIGN_CENTER, 0);
     visible(instrumentLine, false);
+    createMeterPanel(screen, theme);
 
     menu = lv_obj_create(screen);
     lv_obj_set_pos(menu, 15, 13);
@@ -604,8 +705,13 @@ void showDecode(const char* summary) {
 
 void showUiStatus(const UiStatus& status) {
     if (!scopePlot) return;
-    labelText(statusLine, status.held ? "HOLD" : captureStatus(status.acquisition));
-    const bool scope = status.instrument == nullptr;
+    const bool meter = status.meter != nullptr;
+    if (meter && !meterControls) meterRedraw = true;
+    meterControls = meter;
+    visible(meterPanel, meter);
+    if (meter) updateMeterPanel(status);
+    else labelText(statusLine, status.held ? "HOLD" : captureStatus(status.acquisition));
+    const bool scope = status.instrument == nullptr && !meter;
     controlInScope = scope;
     fftVisible = status.fft;
     const bool showTrace = scope && (!status.fft || spectrumOverlay);
@@ -627,8 +733,8 @@ void showUiStatus(const UiStatus& status) {
     visible(decodeLine, scope && !showReadouts);
     for (auto* line : measurementsLine) visible(line, showReadouts);
     if (showReadouts) updateMeasurements(active);
-    visible(instrumentLine, !scope);
-    if (!scope) labelText(instrumentLine, status.reading);
+    visible(instrumentLine, !scope && !meter);
+    if (!scope && !meter) labelText(instrumentLine, status.reading);
     const bool known = scope && status.triggerLevelKnown;
     if (known && (!triggerKnown || shownTrigger != status.triggerLevel)) {
         shownTrigger = status.triggerLevel;
@@ -640,7 +746,7 @@ void showUiStatus(const UiStatus& status) {
     }
     triggerKnown = known;
     char unit[64];
-    if (!scope) std::snprintf(unit, sizeof(unit), "%s", status.instrument);
+    if (!scope) std::snprintf(unit, sizeof(unit), "%s", status.instrument ? status.instrument : "Multimeter");
     else if (control == Control::View) std::snprintf(unit, sizeof(unit), "View  |  Left/Right pan  |  Up/Down zoom");
     else if (control == Control::Cursor)
         std::snprintf(unit, sizeof(unit), "Cursor %c  |  SELECT changes cursor  |  Arrows move", secondCursor ? 'B' : 'A');
@@ -654,7 +760,7 @@ void showUiStatus(const UiStatus& status) {
         std::snprintf(unit, sizeof(unit), "CH%u selected  |  ADC codes  |  %s", active + 1, status.decoder);
     else std::snprintf(unit, sizeof(unit), "CH%u selected  |  ADC codes", active + 1);
     labelText(unitLine, unit);
-    labelText(storageLine, status.detail ? status.detail : status.storage);
+    labelText(storageLine, meter ? "RUN/STOP HOLD   SELECT REL   MOVE TREND" : status.detail ? status.detail : status.storage);
     labelText(radioLine, status.wireless);
 }
 

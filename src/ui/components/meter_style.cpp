@@ -27,6 +27,11 @@ bool MeterLook::operator==(const MeterLook &b) const {
 }
 const lv_font_t *MeterLook::text(MeterRole role, unsigned size) const { return MeterStyles::text(fonts[unsigned(role)], size); }
 const lv_font_t *MeterStyles::text(unsigned family, unsigned size) {
+#if defined(OPENOSC_FNIRSI_2C53T)
+    // The AT32 image's resident IBM text shares the scope's English font set.
+    (void)family;
+    return Elements::font(size);
+#else
     if (family != MeterAppearanceCatalog::TextMono) return Elements::font(size);
     switch (size) {
     case 14: return &openosc_mono_14;
@@ -35,6 +40,7 @@ const lv_font_t *MeterStyles::text(unsigned family, unsigned size) {
     case 40: return &openosc_numeric_40;
     default: return &openosc_mono_12;
     }
+#endif
 }
 MeterLook MeterStyles::look(unsigned scheme, unsigned face, const MeterAppearance &appearance, const Theme &theme, uint32_t parameters) {
     MeterLook look;
@@ -69,17 +75,26 @@ MeterLook MeterStyles::look(unsigned scheme, unsigned face, const MeterAppearanc
 }
 ReadingFonts MeterStyles::reading(unsigned face, unsigned size) {
     struct Sized { unsigned size; const lv_font_t *font; };
+#if defined(OPENOSC_FNIRSI_2C53T)
+    (void)face;
+    static const Sized faces[] = {{64, &openosc_ibm_64}, {56, &openosc_numeric_56}};
+#else
     // 72 and 80: the large reading (Primary without bar graph and statistics).
     static const Sized faces[Faces][4] = {{{80, &openosc_ibm_80}, {72, &openosc_ibm_72}, {64, &openosc_ibm_64}, {52, &openosc_ibm_52}},
                                           {{80, &openosc_mono_80}, {72, &openosc_mono_72}, {64, &openosc_mono_64}, {56, &openosc_numeric_56}},
                                           {{80, &openosc_segment_80}, {72, &openosc_segment_72}, {64, &openosc_segment_64}, {52, &openosc_segment_52}}};
+#endif
     static const Sized shared[] = {{40, &openosc_numeric_40}, {32, &openosc_numeric_32}, {24, &openosc_ui_24},
                                    {14, &openosc_ui_14}, {12, &openosc_ui_12}};
     ReadingFonts result;
     const auto add = [&](const Sized &entry) {
         if (entry.font && entry.size <= size && result.count < ReadingFonts::Capacity) result.fonts[result.count++] = entry.font;
     };
+#if defined(OPENOSC_FNIRSI_2C53T)
+    for (const auto &entry : faces) add(entry);
+#else
     for (const auto &entry : faces[face < Faces ? face : unsigned(Ibm)]) add(entry);
+#endif
     for (const auto &entry : shared) add(entry);
     if (!result.count) result.fonts[result.count++] = &openosc_ui_12;
     return result;

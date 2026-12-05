@@ -25,7 +25,11 @@ struct CountScale {
     }
     constexpr bool operator!=(const CountScale &other) const { return !(*this == other); }
     static constexpr CountScale of(board::DmmCounts counts) {
-        return counts == board::DmmCounts::Counts66000 ? CountScale{66000, 11} : CountScale{25000, 5};
+        switch (counts) {
+        case board::DmmCounts::Counts66000: return {66000, 11};
+        case board::DmmCounts::Counts20000: return {20000, 4};
+        default: return {25000, 5};
+        }
     }
 };
 inline constexpr CountScale BoardScale = CountScale::of(board::Current::Features.dmmCounts);

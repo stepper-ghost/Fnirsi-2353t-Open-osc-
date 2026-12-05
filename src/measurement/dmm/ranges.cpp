@@ -62,6 +62,10 @@ Table of(const Model &m, Function f) {
 }
 }
 const RangeInfo *Ranges::list(Function f, board::DmmCounts counts, unsigned &count) {
+    if (counts == board::DmmCounts::Counts20000) {
+        count = 0;
+        return nullptr;
+    }
     const auto t = of(model(counts), f);
     count = t.count; return t.values;
 }
@@ -78,7 +82,7 @@ const RangeInfo *Ranges::current(const Result &result, unsigned *index) {
             if (index) *index = i;
             return ranges + i;
         }
-    if (result.primary.status != DataStatus::Overload) return nullptr;
+    if (!ranges || result.primary.status != DataStatus::Overload) return nullptr;
     const auto &m = model(board::Current::Features.dmmCounts);
     for (unsigned i = 0; i < m.overloads; ++i) {
         const auto &alias = m.overload[i];

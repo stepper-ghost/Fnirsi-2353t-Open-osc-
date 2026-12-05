@@ -2,7 +2,8 @@
 #define LV_CONF_H
 #define LV_COLOR_FORMAT_DEFAULT LV_COLOR_FORMAT_RGB565
 #define LV_USE_OS LV_OS_NONE
-#define LV_MEM_SIZE (40 * 1024U)
+// The scope and meter share one retained tree. The meter's large glyph masks also use this pool.
+#define LV_MEM_SIZE (48 * 1024U)
 #define LV_DEF_REFR_PERIOD 20
 #define LV_USE_DRAW_DMA2D 0
 #define LV_USE_LOG 0

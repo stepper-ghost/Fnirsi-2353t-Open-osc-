@@ -1,5 +1,7 @@
 #pragma once
+#include "openosc/data/decimal.hpp"
 #include "openosc/measurement/dmm/display_prefix.hpp"
+#include "openosc/measurement/dmm/relative.hpp"
 #include "openosc/i18n/text.hpp"
 #include "openosc/measurement/dmm/result.hpp"
 #include <cstdio>
@@ -77,6 +79,26 @@ struct MeterText {
             return true;
         }
         return displayReading(result, output, capacity);
+    }
+    // The local REL value uses the same prefix and quantum as the live digits. For temperature
+    // the relative value converts as a difference, omitting the Fahrenheit zero-point offset.
+    static bool shown(const dmm::Result &result, const dmm::RelativeReading *relative,
+                      char *output, size_t capacity, const char *&shownUnit) {
+        if (!relative || !relative->matches(result) || !result.primary.valid())
+            return shown(result, output, capacity, shownUnit);
+        const double measured = result.primary.si - relative->reference().si;
+        const char *prefixed = nullptr;
+        if (dmm::DisplayPrefix::of(result).format(measured, output, capacity, prefixed)) {
+            shownUnit = unit(prefixed);
+            return true;
+        }
+        NumericValue parsed;
+        const double factor = UnitParser::parse("1", result.unit, parsed) ? parsed.si : 1;
+        const double value = result.primary.quantity == Quantity::Temperature
+            ? dmm::TemperatureUnits::display(measured, result.unit, true) : measured / factor;
+        shownUnit = unit(result.unit);
+        return Decimal::fixed(value, dmm::Resolution::decimals(result), output, capacity) ||
+               Decimal::number(value, output, capacity, 6);
     }
     // Every unit the main reading can show (unit() of the packets' units and of the #168 prefixes).
     static constexpr const char *ReadingUnits[] = {"V", "mV", "uV", "A", "mA", "µA", "Ω", "kΩ", "MΩ",

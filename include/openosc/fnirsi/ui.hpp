@@ -3,14 +3,22 @@
 #include "openosc/acquisition/frame.hpp"
 #include "openosc/acquisition/spectrum.hpp"
 
+namespace openosc::dmm {
+class History;
+class RelativeReading;
+class Statistics;
+struct Result;
+}
+
 namespace openosc::fnirsi {
 
 enum class UiAction : uint8_t {
     None, ToggleHold, TimebaseSlower, TimebaseFaster, SelectCh1, SelectCh2,
-    ToggleFft, NextDecoder, SaveCapture, ToggleWifi, ToggleBle, PowerOff,
+    ToggleFft, NextDecoder, SaveCapture, RecallCapture, ToggleWifi, ToggleBle, PowerOff,
     ToggleMeter, ToggleGenerator,
     RefreshScope, TriggerLevelUp, TriggerLevelDown,
     RangeDown, RangeUp, ToggleCoupling, NextTriggerMode, NextTriggerSlope,
+    MeterHoldToggle, MeterRelativeToggle, MeterStatsReset, MeterNextHoldMode,
 };
 
 struct UiStatus {
@@ -26,6 +34,13 @@ struct UiStatus {
     unsigned selectedChannel = 0;
     int16_t triggerLevel = 0;
     bool triggerLevelKnown = false;
+    const dmm::Result* meter = nullptr;
+    const dmm::Statistics* meterStatistics = nullptr;
+    const dmm::RelativeReading* meterRelative = nullptr;
+    const dmm::History* meterHistory = nullptr;
+    const char* meterHoldMode = nullptr;
+    uint64_t meterTrendTimeUs = 0;
+    bool meterHeld = false;
 };
 
 // Call after initializeDisplay().
