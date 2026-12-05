@@ -4,7 +4,7 @@ This ESP-IDF project runs on the Waveshare ESP32-S3-Zero-N8R8, SKU 33879. It use
 
 ## Build
 
-With ESP-IDF 5.5.5 or later in the 5.x series activated, run from the repository root:
+Activate ESP-IDF 5.5.5 or later in the 5.x series and build from the repository root.
 
 ```sh
 idf.py -C src/esp32s3 build
@@ -32,6 +32,6 @@ A command takes one request slot and one response slot. The master transmits zer
 
 FSP1 opcode 4 at address zero encapsulates one short OpenOSC Companion COBS frame, including both delimiters. Hello sends `OSC1`. The bridge supports Status, Mode, Scan, Network, Join, Bluetooth, Tcp, Idle, WifiPower, Clock, Exchange and Sleep. Use a longer READY timeout for commands that initialize radio hardware or update NVS. A retransmission of the most recent radio request with the same outer sequence and frame receives the cached reply.
 
-Wi-Fi supports access-point and station modes. Status returns the AP password, BLE pairing PIN and address. The AP password is unique to the module and is saved in NVS. When enabled with Tcp, OpenOSC serves SCPI on TCP 5025 and on WebSocket 5026 at `/scpi`. Use TCP SCPI on a trusted network. BLE uses bonded Nordic UART Service with an authenticated RX characteristic.
+Wi-Fi supports access-point and station modes. Status returns the AP password, BLE pairing PIN and address. The module generates and saves its own AP password in NVS. When enabled with Tcp, OpenOSC serves plaintext SCPI on TCP 5025 and on WebSocket 5026 at `/scpi`. BLE uses bonded Nordic UART Service with an authenticated RX characteristic.
 
 The ESP relays SCPI bytes over SPI. When a client is connected, Status requested with `IncludeScpiSession` sets the `ScpiSession` bit. Exchange carries the session ID, receive allowance, abort flag and instrument output on requests, and result, session ID, available output credit and client input on replies. The AT32 OpenOSC application executes the instrument commands. Sleep stops the radio services and leaves the SPI store available until the ESP loses power.
