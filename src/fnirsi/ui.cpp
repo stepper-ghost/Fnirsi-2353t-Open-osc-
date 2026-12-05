@@ -320,16 +320,33 @@ void showSpectrum(const scope::SpectrumStorage& spectrum) {
     auto* values = lv_chart_get_series_y_array(spectrumPlot, spectrumSeries);
     for (unsigned i = 0; i < bins; ++i) values[i] = toMilliCodes(spectrum.amplitude[i]);
     lv_chart_refresh(spectrumPlot);
-    char spacing[24], text[64];
-    formatHertz(spacing, sizeof(spacing), result.binHz);
-    if (result.hasPeak) {
-        char peak[24];
-        formatHertz(peak, sizeof(peak), result.peakHz);
-        std::snprintf(text, sizeof(text), "Peak %s  |  %s/bin", peak, spacing);
+    char text[64];
+    if (result.binHz > 0) {
+        char spacing[24];
+        formatHertz(spacing, sizeof(spacing), result.binHz);
+        if (result.hasPeak) {
+            char peak[24];
+            formatHertz(peak, sizeof(peak), result.peakHz);
+            std::snprintf(text, sizeof(text), "Peak %s  |  %s/bin", peak, spacing);
+        } else {
+            std::snprintf(text, sizeof(text), "%s/bin", spacing);
+        }
+    } else if (result.hasPeak) {
+        std::snprintf(text, sizeof(text), "Peak bin %u  |  timing unverified", result.peakBin);
     } else {
-        std::snprintf(text, sizeof(text), "%s/bin", spacing);
+        std::snprintf(text, sizeof(text), "%u bins  |  timing unverified", bins);
     }
     labelText(spectrumLine, text);
+}
+
+void clearUiRecord() {
+    if (!scopePlot) return;
+    for (auto* series : scopeSeries) lv_chart_set_all_values(scopePlot, series, LV_CHART_POINT_NONE);
+    lv_chart_set_all_values(spectrumPlot, spectrumSeries, LV_CHART_POINT_NONE);
+    labelText(frameLine, "");
+    labelText(spectrumLine, "FFT waiting for a valid capture");
+    labelText(decodeLine, "");
+    spectrumLimit = 0;
 }
 
 void showDecode(const char* summary) {

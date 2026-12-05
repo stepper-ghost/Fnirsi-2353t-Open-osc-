@@ -28,6 +28,7 @@ bool initializeUi();
 UiAction serviceUi(uint32_t now);
 void showFrame(const scope::FrameView& frame);
 void showSpectrum(const scope::SpectrumStorage& spectrum);
+void clearUiRecord();
 void showDecode(const char* summary);
 void showUiStatus(const UiStatus& status);
 
